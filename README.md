@@ -151,6 +151,7 @@ channels = [
 | `auth_method` | `"none"` | `sasl` (with `sasl_user`, `sasl_pass`), `nickserv` (with `nickserv_pass`) or `none`. |
 | `on_connect_commands` | `[]` | Raw IRC commands sent once connected, before joining channels. Work with any `auth_method`. |
 | `on_connect_delay_sec` | `2.0` | Wait before sending `on_connect_commands`. |
+| `join_delay_sec` | `5`, or `0` with `sasl` | Wait before joining channels, after authenticating and sending `on_connect_commands`, so that services can log the bot in first. |
 | `nick_taken_commands` | `[]` | Raw IRC commands to get the nick back. If the nick is in use, the bot connects as `mybot_1` (then `_2`, `_3`) and sends these before authenticating. |
 
 | Channel option | Default | Description |

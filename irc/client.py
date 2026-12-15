@@ -387,6 +387,8 @@ class IRCClient:
             await asyncio.sleep(cfg.on_connect_delay_sec)
             await self._run_commands(cfg.on_connect_commands)
 
+        await asyncio.sleep(cfg.join_delay)
+
         # self.cfg, not cfg: a reload may have changed the channel list meanwhile
         for chan in self.cfg.channels:
             await self.join(chan.name)

@@ -112,10 +112,20 @@ class NetworkConfig:
     on_connect_commands: list[str] = field(default_factory=list)
     on_connect_delay_sec: float = 2.0
 
+    # Wait before joining channels, so that services can log us in first.
+    # None means the default: no wait with SASL, 5 seconds otherwise
+    join_delay_sec: float | None = None
+
     # Raw commands sent once connected, if we had to settle for a fallback nick
     nick_taken_commands: list[str] = field(default_factory=list)
 
     channels: list[ChannelConfig] = field(default_factory=list)
+
+    @property
+    def join_delay(self) -> float:
+        if self.join_delay_sec is not None:
+            return self.join_delay_sec
+        return 0 if self.auth_method == "sasl" else 5
 
     def get_channel(self, name: str) -> ChannelConfig | None:
         for chan in self.channels:
@@ -179,13 +189,13 @@ def _build(cls, raw, where: str):
     unknown = sorted(set(raw) - set(known))
     if unknown:
         raise ValueError(f"{where}: unknown option(s): {', '.join(unknown)}")
-    types = {"str": str, "int": int, "bool": bool, "float": (int, float)}
+    types = {"str": str, "int": int, "bool": bool, "float": (int, float), "float | None": (int, float)}
     for key, value in raw.items():
         ftype = known[key].type
         expected = types.get(ftype)
         if expected and (not isinstance(value, expected)
                          or (isinstance(value, bool) and ftype != "bool")):
-            raise ValueError(f"{where}: {key} must be of type {ftype}")
+            raise ValueError(f"{where}: {key} must be of type {ftype.removesuffix(' | None')}")
         if ftype == "list[str]" and not (
             isinstance(value, list) and all(isinstance(v, str) for v in value)
         ):

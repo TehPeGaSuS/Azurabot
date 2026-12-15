@@ -27,6 +27,17 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 
+def _log_config_hints(cfg: cfg_module.Config) -> None:
+    """Point out settings that are valid but probably not what the owner wants."""
+    if not cfg.webhook.secret:
+        log.warning("[webhook] secret is empty: anyone who can reach the webhook can post songs")
+    if not cfg.azuracast.nowplaying_url:
+        log.warning(
+            "The nowplaying_url setting is not set. "
+            "The bot will announce songs only when the next webhook triggers it."
+        )
+
+
 async def main() -> None:
     config_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("config.toml")
     config_path = config_path.resolve()
@@ -51,8 +62,7 @@ async def main() -> None:
     event_queue: asyncio.Queue[SongEvent] = asyncio.Queue()
     last_event: list[SongEvent | None] = [None]
 
-    if not cfg.webhook.secret:
-        log.warning("[webhook] secret is empty: anyone who can reach the webhook can post songs")
+    _log_config_hints(cfg)
 
     # ── Webhook server ────────────────────────────────────────────────────
     webhook = WebhookServer(
@@ -155,6 +165,7 @@ async def main() -> None:
             channel_commands.reload(new_cfg, removed_networks=summary["removed"])
             pm_commands.reload(new_cfg)  # type: ignore[union-attr]
             webhook.secret = new_cfg.webhook.secret
+            _log_config_hints(new_cfg)
             if (new_cfg.webhook.host, new_cfg.webhook.port) != (webhook.host, webhook.port):
                 log.warning("The new webhook host/port needs a restart to take effect")
             log.info("Reload complete: %s", summary)
