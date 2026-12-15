@@ -106,6 +106,11 @@ async def main() -> None:
         irc_manager=irc_manager,
     )
 
+    async def joined_handler(network_name: str, channel: str) -> None:
+        await dispatcher.announce_first(network_name, channel, channel_commands.get_event)
+
+    irc_manager._joined_handler = joined_handler
+
     # Tap the queue to keep last_event updated
     original_put = event_queue.put
 
@@ -144,8 +149,9 @@ async def main() -> None:
             except (OSError, ValueError) as exc:
                 log.error("Reload failed, keeping the current config: %s", exc)
                 raise
-            summary = await irc_manager.reload(new_cfg)
+            # Before joining anything, so the dispatcher knows the new channels
             dispatcher.reload(new_cfg)
+            summary = await irc_manager.reload(new_cfg)
             channel_commands.reload(new_cfg, removed_networks=summary["removed"])
             pm_commands.reload(new_cfg)  # type: ignore[union-attr]
             webhook.secret = new_cfg.webhook.secret

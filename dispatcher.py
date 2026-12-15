@@ -55,6 +55,20 @@ class Dispatcher:
                 except asyncio.CancelledError:
                     pass
 
+    async def announce_first(self, network_name: str, channel: str, get_event) -> None:
+        """
+        Called when the bot joins a channel. If nothing was ever announced there,
+        announce the current song now instead of waiting for the next one.
+        """
+        chan = self.cfg.get_channel(network_name, channel)
+        if chan is None or not chan.enabled:
+            return
+        if await self.db.get_last_announced(network_name, channel):
+            return
+        event = await get_event()
+        if event is not None:
+            await self._process_channel(network_name, chan, event, first=True)
+
     async def _run(self) -> None:
         while True:
             event: SongEvent = await self.queue.get()
@@ -70,10 +84,13 @@ class Dispatcher:
                         task.add_done_callback(self._announce_tasks.discard)
 
     async def _process_channel(
-        self, network_name: str, chan: ChannelConfig, event: SongEvent
+        self, network_name: str, chan: ChannelConfig, event: SongEvent, first: bool = False
     ) -> None:
         async with self._locks[(network_name, chan.name.lower())]:
             try:
+                # A webhook may have got there before the first announcement
+                if first and await self.db.get_last_announced(network_name, chan.name):
+                    return
                 await self._announce(network_name, chan, event)
             except Exception:
                 log.exception("Announcing to %s/%s failed", network_name, chan.name)

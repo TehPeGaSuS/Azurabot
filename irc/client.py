@@ -41,11 +41,13 @@ class IRCClient:
         pm_handler: Callable,             # async (network_name, mask, message)
         session_clear_handler: Callable,  # async (network_name, mask, new_nick=None); mask None = all
         channel_handler: Callable | None = None,  # async (network_name, channel, mask, message)
+        joined_handler: Callable | None = None,   # async (network_name, channel), when we join
     ) -> None:
         self.cfg = network_cfg
         self.pm_handler = pm_handler
         self.session_clear_handler = session_clear_handler
         self.channel_handler = channel_handler
+        self.joined_handler = joined_handler
 
         self.nick = network_cfg.nick
         self._running = False
@@ -325,6 +327,10 @@ class IRCClient:
             self.nick = f"{self.cfg.nick}_{self._nick_attempt}"
             log.warning("[%s] %s, trying %s", self.name, reason, self.nick)
             await self._raw(f"NICK {self.nick}")
+
+        elif command == "JOIN" and prefix and params:
+            if prefix.split("!")[0].lower() == self.nick.lower() and self.joined_handler:
+                self._events.put_nowait((self.joined_handler, (self.name, params[0].lstrip(":"))))
 
         elif command == "PRIVMSG" and prefix:
             self._handle_privmsg(prefix, params)

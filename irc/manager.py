@@ -24,6 +24,7 @@ class IRCManager:
         self._pm_handler = pm_handler
         self._session_clear_handler = session_clear_handler
         self._channel_handler = channel_handler
+        self._joined_handler: Callable | None = None  # set by main
 
     async def start(self) -> None:
         for net in self._cfg.networks:
@@ -115,6 +116,7 @@ class IRCManager:
             self._pm_handler,
             self._session_clear_handler,
             channel_handler=self._channel_handler,
+            joined_handler=self._joined_handler,
         )
         self._clients[net_cfg.name] = client
         task = asyncio.create_task(client.start(), name=f"irc-{net_cfg.name}")

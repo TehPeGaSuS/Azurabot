@@ -172,6 +172,8 @@ With `listeners` or `dj` off, the part of the announce format between `|` separa
 | `Xm` | Announce at most once every X minutes, only if the song changed. |
 | `Xh` | Announce at most once every X hours, only if the song changed. |
 
+When the bot joins a channel it has never announced to, it posts the current song right away, whatever the mode. This needs `nowplaying_url` unless a webhook has already arrived. The last announce time is kept in the database, so restarts don't reset the interval.
+
 ### Upgrading from the old config format
 
 Older versions used `[[networks]]` blocks and kept channels in the database. The bot refuses to start with that format. To convert:

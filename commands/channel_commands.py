@@ -8,6 +8,7 @@ so the current song acts as the natural cooldown.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import logging
 import time
@@ -35,6 +36,7 @@ class ChannelCommandHandler:
 
         # (network_name, channel, command) -> last song_id replied with
         self._last_replied: dict[tuple[str, str, str], str] = {}
+        self._poll_lock = asyncio.Lock()
         # Last API poll result and when it was fetched
         self._polled: tuple[SongEvent | None, float] = (None, -_POLL_CACHE_SEC)
         # (network_name, channel) -> when we last said there is no information
@@ -80,8 +82,12 @@ class ChannelCommandHandler:
         elif command == "next":
             await self._cmd_next(network_name, chan)
 
-    async def _get_event(self) -> SongEvent | None:
+    async def get_event(self) -> SongEvent | None:
         """Return last_event if available, otherwise fall back to a live API poll."""
+        async with self._poll_lock:  # one poll serves everyone waiting
+            return await self._get_event()
+
+    async def _get_event(self) -> SongEvent | None:
         if self.last_event[0] is not None:
             return self.last_event[0]
         # Kept apart from last_event and only briefly, so that !np keeps following
@@ -106,7 +112,7 @@ class ChannelCommandHandler:
 
     async def _cmd_np(self, network_name: str, chan: ChannelConfig) -> None:
         channel = chan.name
-        event = await self._get_event()
+        event = await self.get_event()
         if event is None:
             await self._no_info(network_name, channel, "No song information available yet.")
             return
@@ -125,7 +131,7 @@ class ChannelCommandHandler:
 
     async def _cmd_next(self, network_name: str, chan: ChannelConfig) -> None:
         channel = chan.name
-        event = await self._get_event()
+        event = await self.get_event()
         if event is None or event.playing_next is None:
             await self._no_info(network_name, channel, "No upcoming song information available.")
             return
