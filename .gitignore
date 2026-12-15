@@ -4,6 +4,7 @@ __pycache__/
 *.db
 *.db-shm
 *.db-wal
+# Your real config contains passwords, never commit it
+config.toml
 config.local.toml
-# Don't commit your real config — it contains passwords
-# config.toml
+

@@ -33,6 +33,9 @@ async def main() -> None:
     log.info("Loading config from %s", config_path)
     try:
         cfg = cfg_module.load(config_path)
+    except FileNotFoundError:
+        log.error("%s not found. Copy config.example.toml to config.toml and edit it.", config_path)
+        sys.exit(1)
     except (OSError, ValueError) as exc:
         log.error("Could not load config: %s", exc)
         sys.exit(1)

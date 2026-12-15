@@ -42,8 +42,9 @@ pip install -r requirements.txt
 Copy the example config and edit it:
 
 ```bash
-cp config.toml config.local.toml
-$EDITOR config.local.toml
+cp config.example.toml config.toml
+chmod 600 config.toml
+$EDITOR config.toml
 ```
 
 ### config.toml reference
@@ -197,7 +198,7 @@ Older versions used `[[networks]]` blocks and kept channels in the database. The
 python main.py
 
 # With a custom config path
-python main.py config.local.toml
+python main.py /path/to/other.toml
 ```
 
 The database path in `[database]` is resolved relative to the config file's location, so `bot.db` always lives next to your config regardless of what directory you launch from.
@@ -215,7 +216,7 @@ After=network.target
 Type=simple
 User=youruser
 WorkingDirectory=/opt/azurabot
-ExecStart=/opt/azurabot/.venv/bin/python main.py config.toml
+ExecStart=/opt/azurabot/.venv/bin/python main.py
 Restart=on-failure
 RestartSec=10
 
@@ -328,7 +329,7 @@ azurabot/
 │   └── channel_commands.py Public channel commands (!np, !next)
 ├── export_channels.py      Prints channels from an old bot.db as config entries
 ├── requirements.txt
-├── config.toml             Example config (copy and edit)
+├── config.example.toml     Example config (copy to config.toml and edit)
 └── README.md
 ```
 
@@ -340,7 +341,7 @@ azurabot/
 - The webhook `secret` prevents unauthorized parties from triggering announcements. Always set it and keep it out of version control.
 - The owner `password` is stored in `config.toml` in plaintext — restrict file permissions (`chmod 600 config.toml`).
 - Bot sessions are in-memory and reset on restart — you will need to re-identify after a bot restart.
-- `config.toml` should **not** be committed to a public repository. Add it to `.gitignore`.
+- `config.toml` should **not** be committed to a public repository. It is already in `.gitignore`.
 
 ---
 
