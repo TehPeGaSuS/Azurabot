@@ -154,6 +154,21 @@ def _unescape(s: str) -> str:
     return s.encode("raw_unicode_escape").decode("unicode_escape")
 
 
+_ANNOUNCE_VARS = (
+    "radio_name", "artist", "title", "text", "listeners", "dj_name", "song_id", "station_url",
+)
+_NEXT_VARS = ("artist", "title", "text", "radio_name")
+
+
+def _check_format(where: str, fmt: str, variables: tuple[str, ...]) -> None:
+    try:
+        fmt.format(**dict.fromkeys(variables, ""))
+    except KeyError as exc:
+        raise ValueError(f"{where}: unknown variable {{{exc.args[0]}}}") from None
+    except (IndexError, ValueError, AttributeError) as exc:
+        raise ValueError(f"{where}: {exc}") from None
+
+
 def _build(cls, raw, where: str):
     """Build a dataclass from a TOML table, rejecting unknown/missing/mistyped keys."""
     if not isinstance(raw, dict):
@@ -260,6 +275,10 @@ def load(path: str | Path = "config.toml") -> Config:
     names = [n.name.lower() for n in networks]
     if len(names) != len(set(names)):
         raise ValueError("Two networks have the same name (names are case-insensitive)")
+
+    _check_format("[announce] format", announce.format, _ANNOUNCE_VARS)
+    _check_format("[commands] np_format", commands.np_format, _ANNOUNCE_VARS)
+    _check_format("[commands] next_format", commands.next_format, _NEXT_VARS)
 
     if not networks:
         raise ValueError("No networks defined in config.toml")

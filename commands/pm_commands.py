@@ -10,8 +10,8 @@ network, the owner can control channels across all networks.
 Channels and their settings are defined in the config file only; nothing here
 edits them. enable/disable are temporary and last until the next reload.
 
-After 3 failed attempts from a (network, mask) pair, it is locked out for
-10 minutes.
+After 3 failed attempts from a host on a network, that host is locked out
+for 10 minutes.
 
 All commands are case-insensitive. Unrecognized commands get a help hint.
 """
@@ -19,6 +19,7 @@ All commands are case-insensitive. Unrecognized commands get a help hint.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import time
 from datetime import datetime, timezone
@@ -58,7 +59,7 @@ class PMCommandHandler:
 
         # (network_name, mask) -> True (authenticated)
         self._sessions: dict[tuple[str, str], bool] = {}
-        # (network_name, mask) -> (fail_count, lockout_until)
+        # (network_name, host) -> (fail_count, expires_at)
         self._failed: dict[tuple[str, str], tuple[int, float]] = {}
 
     # ------------------------------------------------------------------ #
@@ -69,6 +70,13 @@ class PMCommandHandler:
         message = message.strip()
         if not message:
             return
+
+        # Same nick with another user@host: the host changed or it's someone else,
+        # so whatever session that nick had is over
+        nick = mask.split("!")[0].lower()
+        for net, old in list(self._sessions):
+            if net == network_name and old != mask and old.split("!")[0].lower() == nick:
+                self.clear_session(net, old)
 
         parts = message.split()
         cmd = parts[0].lower()
@@ -118,16 +126,15 @@ class PMCommandHandler:
         return self._sessions.get((network_name, mask), False)
 
     def _is_locked(self, network_name: str, mask: str) -> bool:
-        key = (network_name, mask)
-        entry = self._failed.get(key)
-        if not entry:
-            return False
-        count, until = entry
-        if count >= _LOCKOUT_ATTEMPTS and time.time() < until:
-            return True
-        if time.time() >= until:
-            self._failed.pop(key, None)
-        return False
+        now = time.monotonic()
+        self._failed = {k: v for k, v in self._failed.items() if v[1] > now}
+        count, _ = self._failed.get(self._fail_key(network_name, mask), (0, 0))
+        return count >= _LOCKOUT_ATTEMPTS
+
+    @staticmethod
+    def _fail_key(network_name: str, mask: str) -> tuple[str, str]:
+        """Failures count per host, so changing nick or ident doesn't reset them."""
+        return (network_name, mask.rsplit("@", 1)[-1].lower())
 
     async def _resolve_channel(
         self, network_name: str, mask: str, channel: str, explicit_net: str | None
@@ -164,17 +171,18 @@ class PMCommandHandler:
             return
 
         nickname, password = args[0], args[1]
-        key = (network_name, mask)
-        if nickname == self.cfg.owner.nickname and password == self.cfg.owner.password:
-            self._sessions[key] = True
+        key = self._fail_key(network_name, mask)
+        if nickname == self.cfg.owner.nickname and hmac.compare_digest(
+            password.encode(), self.cfg.owner.password.encode()
+        ):
+            self._sessions[(network_name, mask)] = True
             self._failed.pop(key, None)
             log.info("Owner identified from %s on %s", mask, network_name)
             await self._reply(network_name, mask, "Authenticated. Welcome.")
         else:
             count, _ = self._failed.get(key, (0, 0))
             count += 1
-            until = time.time() + _LOCKOUT_DURATION if count >= _LOCKOUT_ATTEMPTS else 0
-            self._failed[key] = (count, until)
+            self._failed[key] = (count, time.monotonic() + _LOCKOUT_DURATION)
             remaining = _LOCKOUT_ATTEMPTS - count
             if remaining > 0:
                 await self._reply(network_name, mask, f"Wrong credentials. {remaining} attempt(s) left.")
@@ -188,10 +196,23 @@ class PMCommandHandler:
         else:
             await self._reply(network_name, mask, "You were not logged in.")
 
-    def clear_session(self, network_name: str, mask: str) -> None:
-        """Called externally when a QUIT is observed for this mask on this network."""
+    def clear_session(
+        self, network_name: str, mask: str | None, new_nick: str | None = None
+    ) -> None:
+        """
+        Called on a QUIT from this mask, or with None when we lose the connection.
+        With new_nick (a NICK change), the session moves to the new mask instead.
+        """
+        if mask is None:
+            self._sessions = {k: v for k, v in self._sessions.items() if k[0] != network_name}
+            return
         if self._sessions.pop((network_name, mask), False):
-            log.info("Session cleared on QUIT: %s on %s", mask, network_name)
+            if new_nick:
+                new_mask = f"{new_nick}!{mask.partition('!')[2]}"
+                self._sessions[(network_name, new_mask)] = True
+                log.info("Session moved: %s -> %s on %s", mask, new_mask, network_name)
+            else:
+                log.info("Session cleared: %s on %s", mask, network_name)
 
     # ------------------------------------------------------------------ #
     # Channels

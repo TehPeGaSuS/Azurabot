@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import time
 
 from announcer import format_message
 from config import ChannelConfig, Config
 from webhook import SongEvent, fetch_now_playing
 
 log = logging.getLogger(__name__)
+
+_POLL_CACHE_SEC = 15
 
 
 class ChannelCommandHandler:
@@ -31,6 +34,8 @@ class ChannelCommandHandler:
 
         # (network_name, channel, command) -> last song_id replied with
         self._last_replied: dict[tuple[str, str, str], str] = {}
+        # Last API poll result and when it was fetched
+        self._polled: tuple[SongEvent | None, float] = (None, 0.0)
 
     def _set_cfg(self, cfg: Config) -> None:
         self.cfg = cfg
@@ -76,13 +81,18 @@ class ChannelCommandHandler:
         """Return last_event if available, otherwise fall back to a live API poll."""
         if self.last_event[0] is not None:
             return self.last_event[0]
+        # Kept apart from last_event and only briefly, so that !np keeps following
+        # the station even if webhooks never arrive
+        polled, polled_at = self._polled
+        if polled is not None and time.monotonic() - polled_at < _POLL_CACHE_SEC:
+            return polled
         url = self.az_cfg.nowplaying_url
         if not url:
             return None
         log.debug("No cached event — polling AzuraCast API")
         event = await fetch_now_playing(url)
         if event is not None:
-            self.last_event[0] = event
+            self._polled = (event, time.monotonic())
         return event
 
     async def _cmd_np(self, network_name: str, chan: ChannelConfig) -> None:
@@ -127,7 +137,7 @@ class ChannelCommandHandler:
         }
         try:
             message = self.cmd_cfg.next_format.format(**variables)
-        except KeyError as exc:
-            log.error("Unknown variable in next_format: %s", exc)
+        except (KeyError, IndexError, ValueError, AttributeError) as exc:
+            log.error("Invalid next_format: %r", exc)
             message = f"Next up: {variables['artist']} - {variables['title']}"
         await self.irc.send(network_name, channel, message)

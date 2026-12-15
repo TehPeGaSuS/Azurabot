@@ -16,6 +16,7 @@ import asyncio
 import base64
 import logging
 import ssl
+import time
 from typing import Callable
 
 log = logging.getLogger(__name__)
@@ -25,6 +26,9 @@ _BACKOFF_MAX = 300
 _ENCODING = "utf-8"
 _TIMEOUT = 300        # seconds — drop connection if no data received
 _PING_INTERVAL = 90   # send client PING every N seconds to keep connection alive
+_SEND_BURST = 10      # PRIVMSGs sent at once before pacing starts
+_SEND_INTERVAL = 0.5  # then one every N seconds, to avoid Excess Flood
+_MAX_TEXT_BYTES = 400  # per PRIVMSG, leaves room for our prefix in the 512-byte limit
 _NICK_MAX_ATTEMPTS = 3  # max alternative nicks to try before reconnecting
 
 
@@ -33,7 +37,7 @@ class IRCClient:
         self,
         network_cfg,
         pm_handler: Callable,             # async (network_name, mask, message)
-        session_clear_handler: Callable,  # async (network_name, mask)
+        session_clear_handler: Callable,  # async (network_name, mask, new_nick=None); mask None = all
         channel_handler: Callable | None = None,  # async (network_name, channel, mask, message)
     ) -> None:
         self.cfg = network_cfg
@@ -48,6 +52,8 @@ class IRCClient:
         self._backoff = _BACKOFF_START
         self._sasl_requested = False
         self._registered = False
+        self._send_lock = asyncio.Lock()
+        self._send_next = 0.0             # when the send allowance is full again
         self._post_connect_task: asyncio.Task | None = None
         self._nick_attempt = 0            # fallback counter for OneFM_1, OneFM_2, etc
 
@@ -80,10 +86,17 @@ class IRCClient:
     async def send(self, target: str, message: str) -> bool:
         if not self._connected:
             return False
-        max_len = 400
-        while message:
-            chunk, message = message[:max_len], message[max_len:]
-            await self._raw(f"PRIVMSG {target} :{chunk}")
+        data = message.encode(_ENCODING)
+        while data:
+            # Limits are in bytes; errors="ignore" drops a character cut in half,
+            # which then starts the next line
+            chunk = data[:_MAX_TEXT_BYTES].decode(_ENCODING, errors="ignore")
+            data = data[len(chunk.encode(_ENCODING)):]
+            async with self._send_lock:
+                now = time.monotonic()
+                self._send_next = max(self._send_next, now) + _SEND_INTERVAL
+                await asyncio.sleep(max(0, self._send_next - now - _SEND_BURST * _SEND_INTERVAL))
+                await self._raw(f"PRIVMSG {target} :{chunk}")
         return True
 
     async def join(self, channel: str) -> None:
@@ -154,6 +167,8 @@ class IRCClient:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
             self._post_connect_task = None
+            # We can't see QUITs while disconnected, so don't keep sessions
+            await self.session_clear_handler(self.name, None)
 
     async def _begin_registration(self) -> None:
         cfg = self.cfg
@@ -253,6 +268,9 @@ class IRCClient:
             if prefix.split("!")[0].lower() == self.nick.lower():
                 self.nick = params[0].lstrip(":")
                 log.info("[%s] Nick is now %s", self.name, self.nick)
+            else:
+                # Same user@host, so a session follows the new nick
+                await self.session_clear_handler(self.name, prefix, params[0].lstrip(":"))
 
         elif command == "421" and len(params) > 1 and params[1].upper() == "NS":
             if self.cfg.auth_method == "nickserv":
@@ -277,7 +295,11 @@ class IRCClient:
             await self._raw(f"NICK {self.nick}")
 
         elif command == "PRIVMSG" and prefix:
-            await self._handle_privmsg(prefix, params)
+            try:
+                await self._handle_privmsg(prefix, params)
+            except Exception:
+                # A failing command must not take the connection down
+                log.exception("[%s] Error handling message from %s", self.name, prefix)
 
         elif command == "QUIT" and prefix:
             mask = prefix
@@ -350,6 +372,8 @@ class IRCClient:
             return
         target = params[0]
         text = " ".join(params[1:]).lstrip(":")
+        if text.startswith("\x01"):  # CTCP, ACTION
+            return
         if target.lower() == self.nick.lower():
             # Private message to the bot
             await self.pm_handler(self.name, mask, text)
@@ -364,6 +388,8 @@ class IRCClient:
     async def _raw(self, line: str) -> None:
         if self._writer is None:
             return
+        # Song titles etc. come from outside: never let them start a new command
+        line = line.replace("\r", " ").replace("\n", " ").replace("\0", "")
         log.debug("[%s] >> %s", self.name, line)
         try:
             self._writer.write((line + "\r\n").encode(_ENCODING))

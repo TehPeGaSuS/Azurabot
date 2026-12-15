@@ -51,7 +51,7 @@ def format_message(event: SongEvent, cfg: AnnounceConfig, chan: ChannelConfig) -
 
     try:
         return fmt.format(**variables)
-    except KeyError as exc:
-        log.error("Unknown variable in announce format: %s", exc)
+    except (KeyError, IndexError, ValueError, AttributeError) as exc:
+        log.error("Invalid announce format: %r", exc)
         # Return a safe fallback
         return f"Now Playing: {variables['artist']} - {variables['title']}"

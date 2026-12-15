@@ -6,6 +6,7 @@ Validates the secret, parses the payload, and enqueues a SongEvent.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -68,7 +69,7 @@ class WebhookServer:
     async def _handle(self, request: web.Request) -> web.Response:
         # Validate secret via query param or X-Webhook-Secret header
         secret = request.query.get("secret") or request.headers.get("X-Webhook-Secret", "")
-        if self.secret and secret != self.secret:
+        if self.secret and not hmac.compare_digest(secret.encode(), self.secret.encode()):
             log.warning("Webhook rejected: invalid secret from %s", request.remote)
             return web.Response(status=403, text="Forbidden")
 
@@ -129,8 +130,8 @@ def _parse(payload: list | dict) -> SongEvent | None:
 
         now_playing = data["now_playing"]
         song = now_playing["song"]
-        live = data.get("live", {})
-        listeners = data.get("listeners", {})
+        live = data.get("live") or {}
+        listeners = data.get("listeners") or {}
 
         dj_name = ""
         if live.get("is_live"):
@@ -161,6 +162,6 @@ def _parse(payload: list | dict) -> SongEvent | None:
             playing_next=playing_next,
             received_at=datetime.now(timezone.utc),
         )
-    except (KeyError, IndexError, TypeError) as exc:
-        log.error("Failed to parse webhook payload: %s", exc)
+    except (KeyError, IndexError, TypeError, AttributeError, StopIteration) as exc:
+        log.error("Failed to parse webhook payload: %r", exc)
         return None

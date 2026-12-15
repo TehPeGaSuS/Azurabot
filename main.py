@@ -63,9 +63,9 @@ async def main() -> None:
         if pm_commands:
             await pm_commands.handle(network_name, mask, message)
 
-    async def session_clear_handler(network_name: str, mask: str) -> None:
+    async def session_clear_handler(network_name: str, mask: str | None, new_nick: str | None = None) -> None:
         if pm_commands:
-            pm_commands.clear_session(network_name, mask)
+            pm_commands.clear_session(network_name, mask, new_nick)
 
     # ── IRC manager ───────────────────────────────────────────────────────
     irc_manager = IRCManager(cfg, pm_handler, session_clear_handler)
@@ -111,7 +111,13 @@ async def main() -> None:
 
     # ── Start everything ──────────────────────────────────────────────────
     log.info("Starting webhook server...")
-    await webhook.start()
+    try:
+        await webhook.start()
+    except OSError as exc:
+        log.error("Could not start the webhook server: %s", exc)
+        await webhook.stop()
+        await db.close()
+        sys.exit(1)
 
     log.info("Starting IRC clients...")
     await irc_manager.start()  # fires each client as a background task
@@ -136,6 +142,9 @@ async def main() -> None:
             dispatcher.reload(new_cfg)
             channel_commands.reload(new_cfg, removed_networks=summary["removed"])
             pm_commands.cfg = new_cfg  # type: ignore[union-attr]
+            webhook.secret = new_cfg.webhook.secret
+            if (new_cfg.webhook.host, new_cfg.webhook.port) != (webhook.host, webhook.port):
+                log.warning("The new webhook host/port needs a restart to take effect")
             log.info("Reload complete: %s", summary)
             return summary
 

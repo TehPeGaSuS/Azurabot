@@ -6,7 +6,7 @@ An IRC bot that announces now-playing information from an [AzuraCast](https://ww
 
 ## Requirements
 
-- Python **3.11+** (3.10 works but requires the `tomllib` backport — already in `requirements.txt`)
+- Python **3.11+**
 - An AzuraCast instance with webhook support enabled
 - A publicly reachable HTTP endpoint for the webhook receiver (or a local tunnel like ngrok during development)
 
@@ -235,8 +235,8 @@ The new config is compared with the running state:
 
 - Networks are connected, disconnected or, if their own settings changed, reconnected.
 - If only the channel list changed, channels are joined or left without reconnecting.
-- Formats, announce settings and the owner login are swapped in place.
-- `[webhook]` and `[database]` changes need a restart.
+- Formats, announce settings, the owner login and the webhook secret are swapped in place.
+- The webhook `host`/`port` and `[database]` need a restart.
 
 If the new file has an error, the bot logs it and keeps running with the old config. See also the `reload` PM command below.
 
@@ -252,13 +252,13 @@ From any IRC client, PM the bot:
 /msg mybot identify YourNick yourpassword
 ```
 
-Your session is tied to your `nick!user@host` mask and lives until you disconnect or explicitly log out:
+Your session is tied to your `nick!user@host` mask and lives until you or the bot disconnect, your user or host changes, or you explicitly log out. It follows you if you only change nick:
 
 ```
 /msg mybot logout
 ```
 
-After **3 failed attempts**, your hostmask is locked out for **10 minutes**.
+After **3 failed attempts**, your host is locked out for **10 minutes**.
 
 ---
 
@@ -346,7 +346,3 @@ azurabot/
 ## License
 
 MIT
-
-An IRC bot that announces now-playing information from an [AzuraCast](https://www.azuracast.com/) radio station via webhooks. Supports multiple IRC networks simultaneously, per-channel announce modes, and full management via IRC private messages.
-
----

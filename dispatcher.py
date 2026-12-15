@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import defaultdict
 from datetime import datetime, timezone
 
 from announcer import format_message
@@ -33,6 +34,8 @@ class Dispatcher:
         self._task: asyncio.Task | None = None
         self._prune_task: asyncio.Task | None = None
         self._announce_tasks: set[asyncio.Task] = set()
+        # (network_name, channel) -> lock, so two events can't both pass the dedup check
+        self._locks: defaultdict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
 
     def reload(self, new_cfg) -> None:
         """Swap config in-place."""
@@ -67,6 +70,15 @@ class Dispatcher:
                         task.add_done_callback(self._announce_tasks.discard)
 
     async def _process_channel(
+        self, network_name: str, chan: ChannelConfig, event: SongEvent
+    ) -> None:
+        async with self._locks[(network_name, chan.name.lower())]:
+            try:
+                await self._announce(network_name, chan, event)
+            except Exception:
+                log.exception("Announcing to %s/%s failed", network_name, chan.name)
+
+    async def _announce(
         self, network_name: str, chan: ChannelConfig, event: SongEvent
     ) -> None:
         channel = chan.name
@@ -111,8 +123,12 @@ class Dispatcher:
             await asyncio.sleep(self.cfg.announce.prune_interval_sec)
             announce = self.cfg.announce
             # Never prune entries the dedup check still needs
-            count = await self.db.prune_announce_log(
-                max(announce.prune_older_than_sec, announce.dedup_window_sec)
-            )
+            try:
+                count = await self.db.prune_announce_log(
+                    max(announce.prune_older_than_sec, announce.dedup_window_sec)
+                )
+            except Exception:
+                log.exception("Pruning the announce log failed")
+                continue
             if count:
                 log.debug("Pruned %d old announce log entries", count)
