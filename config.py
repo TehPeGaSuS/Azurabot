@@ -6,6 +6,7 @@ settings. The database only holds runtime state (see db.py).
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import tomllib
 from dataclasses import dataclass, field, fields
@@ -97,6 +98,7 @@ class NetworkConfig:
     nick: str
     port: int = 6667
     tls: bool = False
+    bind: str = ""   # local IPv4/IPv6 address to connect from
     auth_method: AuthMethod = "none"
 
     # SASL
@@ -219,6 +221,12 @@ def _load_network(name: str, raw: dict) -> NetworkConfig:
     net = _build(NetworkConfig, {"name": name, **raw}, where)
     if net.auth_method not in AUTH_METHODS:
         raise ValueError(f"{where}: auth_method must be one of: {', '.join(AUTH_METHODS)}")
+
+    if net.bind:
+        try:
+            ipaddress.ip_address(net.bind)
+        except ValueError:
+            raise ValueError(f"{where}: bind must be an IPv4 or IPv6 address") from None
 
     for c in channels_raw:
         chan = _build(ChannelConfig, c, f"{where} channels")

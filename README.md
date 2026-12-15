@@ -147,6 +147,7 @@ channels = [
 | `host`, `nick` | required | Server address and bot nick. |
 | `port` | `6667` | |
 | `tls` | `false` | |
+| `bind` | none | Local IPv4 or IPv6 address to connect from. The server must have an address of the same type. |
 | `auth_method` | `"none"` | `sasl` (with `sasl_user`, `sasl_pass`), `nickserv` (with `nickserv_pass`) or `none`. |
 | `on_connect_commands` | `[]` | Raw IRC commands sent once connected, before joining channels. Work with any `auth_method`. |
 | `on_connect_delay_sec` | `2.0` | Wait before sending `on_connect_commands`. |

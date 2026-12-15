@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import socket
 import ssl
 import time
 from typing import Callable
@@ -146,8 +147,16 @@ class IRCClient:
         if cfg.tls:
             ssl_ctx = ssl.create_default_context()
 
+        bind_args = {}
+        if cfg.bind:
+            # Only resolve the host to addresses of the same family as bind
+            bind_args = {
+                "local_addr": (cfg.bind, 0),
+                "family": socket.AF_INET6 if ":" in cfg.bind else socket.AF_INET,
+            }
+
         reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(cfg.host, cfg.port, ssl=ssl_ctx),
+            asyncio.open_connection(cfg.host, cfg.port, ssl=ssl_ctx, **bind_args),
             timeout=30,
         )
         self._writer = writer
@@ -160,8 +169,7 @@ class IRCClient:
         # drop idle connections (common with ircd-hybrid networks).
         sock = writer.get_extra_info("socket")
         if sock is not None:
-            import socket as _socket
-            sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_KEEPALIVE, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
 
         log.info("[%s] TCP connected", self.name)
 
