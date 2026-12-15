@@ -32,6 +32,7 @@ log = logging.getLogger(__name__)
 
 _LOCKOUT_ATTEMPTS = 3
 _LOCKOUT_DURATION = 600  # seconds
+_REFUSAL_INTERVAL = 5    # seconds between "not authenticated" replies, per network
 
 
 def _on_off(value: bool) -> str:
@@ -59,8 +60,17 @@ class PMCommandHandler:
 
         # (network_name, mask) -> True (authenticated)
         self._sessions: dict[tuple[str, str], bool] = {}
+        # network_name -> when a stranger was last answered
+        self._last_refusal: dict[str, float] = {}
         # (network_name, host) -> (fail_count, expires_at)
         self._failed: dict[tuple[str, str], tuple[int, float]] = {}
+
+    def reload(self, new_cfg: Config) -> None:
+        """Swap config in-place. New owner credentials end all sessions."""
+        if new_cfg.owner != self.cfg.owner:
+            self._sessions.clear()
+            log.info("Owner credentials changed, all sessions ended")
+        self.cfg = new_cfg
 
     # ------------------------------------------------------------------ #
     # Entry point — called by IRCClient on every PM
@@ -91,7 +101,7 @@ class PMCommandHandler:
             return
 
         if not self._is_authed(network_name, mask):
-            await self._reply(network_name, mask, "Not authenticated. Use: identify <nickname> <password>")
+            await self._refuse(network_name, mask, "Not authenticated. Use: identify <nickname> <password>")
             return
 
         dispatch = {
@@ -163,11 +173,11 @@ class PMCommandHandler:
 
     async def _cmd_identify(self, network_name: str, mask: str, args: list[str]) -> None:
         if self._is_locked(network_name, mask):
-            await self._reply(network_name, mask, "Too many failed attempts. Try again later.")
+            await self._refuse(network_name, mask, "Too many failed attempts. Try again later.")
             return
 
         if len(args) < 2:
-            await self._reply(network_name, mask, "Usage: identify <nickname> <password>")
+            await self._refuse(network_name, mask, "Usage: identify <nickname> <password>")
             return
 
         nickname, password = args[0], args[1]
@@ -194,7 +204,7 @@ class PMCommandHandler:
         if self._sessions.pop((network_name, mask), False):
             await self._reply(network_name, mask, "Logged out.")
         else:
-            await self._reply(network_name, mask, "You were not logged in.")
+            await self._refuse(network_name, mask, "You were not logged in.")
 
     def clear_session(
         self, network_name: str, mask: str | None, new_nick: str | None = None
@@ -249,7 +259,7 @@ class PMCommandHandler:
         await self._reply(network_name, mask, f"Listeners:     {_on_off(chan.listeners)}")
         await self._reply(network_name, mask, f"DJ name:       {_on_off(chan.dj)}")
         await self._reply(network_name, mask, f"Enabled:       {'yes' if chan.enabled else 'no'}")
-        await self._reply(network_name, mask, f"Last announce: {last or 'never'}")
+        await self._reply(network_name, mask, f"Last announce: {last["last_announced_at"] if last else 'never'}")
 
     # ------------------------------------------------------------------ #
     # Temporary pause
@@ -405,6 +415,13 @@ class PMCommandHandler:
     # ------------------------------------------------------------------ #
     # Helpers
     # ------------------------------------------------------------------ #
+
+    async def _refuse(self, network_name: str, mask: str, message: str) -> None:
+        """Reply to someone not logged in, rarely enough that a PM flood can't hold up the bot."""
+        now = time.monotonic()
+        if now - self._last_refusal.get(network_name, -_REFUSAL_INTERVAL) >= _REFUSAL_INTERVAL:
+            self._last_refusal[network_name] = now
+            await self._reply(network_name, mask, message)
 
     async def _reply(self, network_name: str, mask: str, message: str) -> None:
         nick = mask.split("!")[0]

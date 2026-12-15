@@ -48,6 +48,9 @@ async def main() -> None:
     event_queue: asyncio.Queue[SongEvent] = asyncio.Queue()
     last_event: list[SongEvent | None] = [None]
 
+    if not cfg.webhook.secret:
+        log.warning("[webhook] secret is empty: anyone who can reach the webhook can post songs")
+
     # ── Webhook server ────────────────────────────────────────────────────
     webhook = WebhookServer(
         queue=event_queue,
@@ -141,7 +144,7 @@ async def main() -> None:
             summary = await irc_manager.reload(new_cfg)
             dispatcher.reload(new_cfg)
             channel_commands.reload(new_cfg, removed_networks=summary["removed"])
-            pm_commands.cfg = new_cfg  # type: ignore[union-attr]
+            pm_commands.reload(new_cfg)  # type: ignore[union-attr]
             webhook.secret = new_cfg.webhook.secret
             if (new_cfg.webhook.host, new_cfg.webhook.port) != (webhook.host, webhook.port):
                 log.warning("The new webhook host/port needs a restart to take effect")

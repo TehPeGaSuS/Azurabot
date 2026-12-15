@@ -20,6 +20,7 @@ class IRCManager:
         self._clients: dict[str, IRCClient] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._cfg = cfg
+        self._lock = asyncio.Lock()  # one reconnect or reload at a time
         self._pm_handler = pm_handler
         self._session_clear_handler = session_clear_handler
         self._channel_handler = channel_handler
@@ -42,6 +43,10 @@ class IRCManager:
         return await client.send(channel, message)
 
     async def reconnect(self, network_name: str) -> bool:
+        async with self._lock:
+            return await self._reconnect(network_name)
+
+    async def _reconnect(self, network_name: str) -> bool:
         net = self._cfg.get_network(network_name)
         if not net or net.name not in self._clients:
             return False
@@ -59,6 +64,10 @@ class IRCManager:
         Returns a summary dict with keys 'added', 'removed', 'restarted',
         'unchanged' (networks), 'joined' and 'parted' ("#channel/network").
         """
+        async with self._lock:
+            return await self._reload(new_cfg)
+
+    async def _reload(self, new_cfg: Config) -> dict:
         new_map = {n.name: n for n in new_cfg.networks}
         summary: dict[str, list[str]] = {
             k: [] for k in ("added", "removed", "restarted", "unchanged", "joined", "parted")

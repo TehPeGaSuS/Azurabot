@@ -86,10 +86,13 @@ class Dispatcher:
         interval_sec = parse_mode(chan.mode)
 
         if interval_sec:
-            last_raw = await self.db.get_last_announced(network_name, channel)
-            if last_raw:
+            last = await self.db.get_last_announced(network_name, channel)
+            if last:
+                if last["last_song_id"] == event.song_id:
+                    log.debug("Skipping %s/%s — song hasn't changed", network_name, channel)
+                    return
                 try:
-                    last_dt = datetime.fromisoformat(last_raw)
+                    last_dt = datetime.fromisoformat(last["last_announced_at"])
                     elapsed = (datetime.now(timezone.utc) - last_dt).total_seconds()
                     if elapsed < interval_sec:
                         log.debug(

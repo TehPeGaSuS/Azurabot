@@ -28,6 +28,7 @@ _TIMEOUT = 300        # seconds — drop connection if no data received
 _PING_INTERVAL = 90   # send client PING every N seconds to keep connection alive
 _SEND_BURST = 10      # PRIVMSGs sent at once before pacing starts
 _SEND_INTERVAL = 0.5  # then one every N seconds, to avoid Excess Flood
+_MAX_PENDING = 50      # messages waiting to be handled; more are dropped
 _MAX_TEXT_BYTES = 400  # per PRIVMSG, leaves room for our prefix in the 512-byte limit
 _NICK_MAX_ATTEMPTS = 3  # max alternative nicks to try before reconnecting
 
@@ -52,6 +53,8 @@ class IRCClient:
         self._backoff = _BACKOFF_START
         self._sasl_requested = False
         self._registered = False
+        # Messages and session changes, handled in order outside the read loop
+        self._events: asyncio.Queue = asyncio.Queue()
         self._send_lock = asyncio.Lock()
         self._send_next = 0.0             # when the send allowance is full again
         self._post_connect_task: asyncio.Task | None = None
@@ -86,6 +89,7 @@ class IRCClient:
     async def send(self, target: str, message: str) -> bool:
         if not self._connected:
             return False
+        writer = self._writer
         data = message.encode(_ENCODING)
         while data:
             # Limits are in bytes; errors="ignore" drops a character cut in half,
@@ -96,7 +100,11 @@ class IRCClient:
                 now = time.monotonic()
                 self._send_next = max(self._send_next, now) + _SEND_INTERVAL
                 await asyncio.sleep(max(0, self._send_next - now - _SEND_BURST * _SEND_INTERVAL))
-                await self._raw(f"PRIVMSG {target} :{chunk}")
+                # The connection may have gone, or been replaced, while we waited
+                if self._writer is not writer or not self._connected:
+                    return False
+                if not await self._raw(f"PRIVMSG {target} :{chunk}"):
+                    return False
         return True
 
     async def join(self, channel: str) -> None:
@@ -159,10 +167,12 @@ class IRCClient:
 
         await self._begin_registration()
         ping_task = asyncio.create_task(self._ping_loop(cfg.host), name=f"ping-{self.name}")
+        self._events = asyncio.Queue()
+        event_task = asyncio.create_task(self._event_loop(), name=f"events-{self.name}")
         try:
             await self._read_loop(reader)
         finally:
-            for task in (ping_task, self._post_connect_task):
+            for task in (ping_task, event_task, self._post_connect_task):
                 if task:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
@@ -197,6 +207,18 @@ class IRCClient:
             except Exception:
                 return
             await asyncio.sleep(_PING_INTERVAL)
+
+    async def _event_loop(self) -> None:
+        """
+        Run the message and session handlers. They may wait on paced replies, so
+        they run here and the read loop stays free to answer PINGs.
+        """
+        while True:
+            handler, args = await self._events.get()
+            try:
+                await handler(*args)
+            except Exception:
+                log.exception("[%s] Error in %s", self.name, handler.__name__)
 
     async def _read_loop(self, reader: asyncio.StreamReader) -> None:
         while True:
@@ -270,7 +292,9 @@ class IRCClient:
                 log.info("[%s] Nick is now %s", self.name, self.nick)
             else:
                 # Same user@host, so a session follows the new nick
-                await self.session_clear_handler(self.name, prefix, params[0].lstrip(":"))
+                self._events.put_nowait(
+                    (self.session_clear_handler, (self.name, prefix, params[0].lstrip(":")))
+                )
 
         elif command == "421" and len(params) > 1 and params[1].upper() == "NS":
             if self.cfg.auth_method == "nickserv":
@@ -295,16 +319,12 @@ class IRCClient:
             await self._raw(f"NICK {self.nick}")
 
         elif command == "PRIVMSG" and prefix:
-            try:
-                await self._handle_privmsg(prefix, params)
-            except Exception:
-                # A failing command must not take the connection down
-                log.exception("[%s] Error handling message from %s", self.name, prefix)
+            self._handle_privmsg(prefix, params)
 
         elif command == "QUIT" and prefix:
             mask = prefix
             if "!" in mask:
-                await self.session_clear_handler(self.name, mask)
+                self._events.put_nowait((self.session_clear_handler, (self.name, mask)))
 
     # ------------------------------------------------------------------ #
     # CAP / SASL
@@ -367,27 +387,30 @@ class IRCClient:
     # PRIVMSG handler
     # ------------------------------------------------------------------ #
 
-    async def _handle_privmsg(self, mask: str, params: list[str]) -> None:
+    def _handle_privmsg(self, mask: str, params: list[str]) -> None:
         if not params:
             return
         target = params[0]
         text = " ".join(params[1:]).lstrip(":")
         if text.startswith("\x01"):  # CTCP, ACTION
             return
+        if self._events.qsize() >= _MAX_PENDING:
+            log.warning("[%s] Too many messages, ignoring one from %s", self.name, mask)
+            return
         if target.lower() == self.nick.lower():
             # Private message to the bot
-            await self.pm_handler(self.name, mask, text)
+            self._events.put_nowait((self.pm_handler, (self.name, mask, text)))
         elif target.startswith(("#", "&", "+", "!")) and self.channel_handler:
             # Channel message
-            await self.channel_handler(self.name, target, mask, text)
+            self._events.put_nowait((self.channel_handler, (self.name, target, mask, text)))
 
     # ------------------------------------------------------------------ #
     # Raw send
     # ------------------------------------------------------------------ #
 
-    async def _raw(self, line: str) -> None:
+    async def _raw(self, line: str) -> bool:
         if self._writer is None:
-            return
+            return False
         # Song titles etc. come from outside: never let them start a new command
         line = line.replace("\r", " ").replace("\n", " ").replace("\0", "")
         log.debug("[%s] >> %s", self.name, line)
@@ -396,3 +419,5 @@ class IRCClient:
             await self._writer.drain()
         except Exception as exc:
             log.error("[%s] Send error: %s", self.name, exc)
+            return False
+        return True

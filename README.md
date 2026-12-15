@@ -336,6 +336,7 @@ azurabot/
 
 ## Security notes
 
+- The bot only sees you quit or change nick if you share a channel with it. If you don't, use `logout` when you are done.
 - The webhook `secret` prevents unauthorized parties from triggering announcements. Always set it and keep it out of version control.
 - The owner `password` is stored in `config.toml` in plaintext — restrict file permissions (`chmod 600 config.toml`).
 - Bot sessions are in-memory and reset on restart — you will need to re-identify after a bot restart.

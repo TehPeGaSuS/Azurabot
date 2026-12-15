@@ -6,6 +6,7 @@ format string and sends them to channels.
 from __future__ import annotations
 
 import logging
+import re
 
 from config import AnnounceConfig, ChannelConfig
 from webhook import SongEvent
@@ -18,13 +19,14 @@ def _drop_segments(fmt: str, variable: str) -> str:
     Remove the '|'-separated segments of fmt that use {variable}.
     If that would leave nothing, only the variable itself is removed.
     """
-    placeholder = "{" + variable + "}"
+    # Also matches {variable:>3}, {variable!s} and the like
+    placeholder = re.compile(r"\{" + variable + r"(?=[}:!.\[])[^}]*\}")
     segments = fmt.split("|")
-    kept = [s for s in segments if placeholder not in s]
+    kept = [s for s in segments if not placeholder.search(s)]
     if len(kept) == len(segments):
         return fmt
     if not kept:
-        return fmt.replace(placeholder, "")
+        return placeholder.sub("", fmt)
     return "|".join(kept).strip(" ")
 
 

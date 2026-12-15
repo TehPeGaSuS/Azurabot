@@ -238,6 +238,11 @@ def load(path: str | Path = "config.toml") -> Config:
     with open(path, "rb") as f:
         raw = tomllib.load(f)
 
+    known = {f.name for f in fields(Config)}
+    unknown = sorted(set(raw) - known)
+    if unknown:
+        raise ValueError(f"Unknown section(s) or option(s): {', '.join(unknown)}")
+
     webhook = _build(WebhookConfig, raw.get("webhook", {}), "[webhook]")
     database = _build(DatabaseConfig, raw.get("database", {}), "[database]")
     owner = _build(OwnerConfig, raw.get("owner", {}), "[owner]")

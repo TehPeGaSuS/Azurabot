@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS channel_state (
     network_name      TEXT NOT NULL COLLATE NOCASE,
     channel           TEXT NOT NULL COLLATE NOCASE,
     last_announced_at TEXT NOT NULL,
+    last_song_id      TEXT NOT NULL,
     PRIMARY KEY (network_name, channel)
 );
 
@@ -88,14 +89,13 @@ class Database:
             )
             return await cur.fetchone() is not None
 
-    async def get_last_announced(self, network_name: str, channel: str) -> str | None:
+    async def get_last_announced(self, network_name: str, channel: str) -> aiosqlite.Row | None:
         async with self._lock:
             cur = await self._db.execute(
-                "SELECT last_announced_at FROM channel_state WHERE network_name=? AND channel=?",
+                "SELECT last_announced_at, last_song_id FROM channel_state WHERE network_name=? AND channel=?",
                 (network_name, channel),
             )
-            row = await cur.fetchone()
-            return row["last_announced_at"] if row else None
+            return await cur.fetchone()
 
     async def log_announce(
         self, network_name: str, channel: str, song_id: str
@@ -112,12 +112,13 @@ class Database:
             )
             await db.execute(
                 """
-                INSERT INTO channel_state (network_name, channel, last_announced_at)
-                VALUES (?, ?, ?)
+                INSERT INTO channel_state (network_name, channel, last_announced_at, last_song_id)
+                VALUES (?, ?, ?, ?)
                 ON CONFLICT(network_name, channel)
-                DO UPDATE SET last_announced_at=excluded.last_announced_at
+                DO UPDATE SET last_announced_at=excluded.last_announced_at,
+                              last_song_id=excluded.last_song_id
                 """,
-                (network_name, channel, now),
+                (network_name, channel, now, song_id),
             )
 
     async def prune_announce_log(self, older_than_sec: int) -> int:

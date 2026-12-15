@@ -31,11 +31,11 @@ def main() -> None:
         db.close()
 
     for net, channels in groupby(rows, key=lambda row: row["network_name"]):
-        key = net if re.fullmatch(r"[A-Za-z0-9_-]+", net) else json.dumps(net)
+        key = net if re.fullmatch(r"[A-Za-z0-9_-]+", net) else json.dumps(net, ensure_ascii=False)
         print(f"[networks.{key}]")
         print("channels = [")
         for row in channels:
-            options = [f"name = {json.dumps(row['channel'])}", f"mode = {json.dumps(row['announce_mode'])}"]
+            options = [f"name = {json.dumps(row['channel'], ensure_ascii=False)}", f"mode = {json.dumps(row['announce_mode'], ensure_ascii=False)}"]
             for column, option in (("show_listeners", "listeners"), ("show_dj", "dj"), ("enabled", "enabled")):
                 if not row[column]:
                     options.append(f"{option} = false")

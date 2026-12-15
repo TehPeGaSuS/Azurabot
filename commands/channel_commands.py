@@ -19,6 +19,7 @@ from webhook import SongEvent, fetch_now_playing
 log = logging.getLogger(__name__)
 
 _POLL_CACHE_SEC = 15
+_NO_INFO_INTERVAL = 30  # seconds between "no information" replies, per channel
 
 
 class ChannelCommandHandler:
@@ -35,7 +36,9 @@ class ChannelCommandHandler:
         # (network_name, channel, command) -> last song_id replied with
         self._last_replied: dict[tuple[str, str, str], str] = {}
         # Last API poll result and when it was fetched
-        self._polled: tuple[SongEvent | None, float] = (None, 0.0)
+        self._polled: tuple[SongEvent | None, float] = (None, -_POLL_CACHE_SEC)
+        # (network_name, channel) -> when we last said there is no information
+        self._last_no_info: dict[tuple[str, str], float] = {}
 
     def _set_cfg(self, cfg: Config) -> None:
         self.cfg = cfg
@@ -84,22 +87,28 @@ class ChannelCommandHandler:
         # Kept apart from last_event and only briefly, so that !np keeps following
         # the station even if webhooks never arrive
         polled, polled_at = self._polled
-        if polled is not None and time.monotonic() - polled_at < _POLL_CACHE_SEC:
+        if time.monotonic() - polled_at < _POLL_CACHE_SEC:
             return polled
         url = self.az_cfg.nowplaying_url
         if not url:
             return None
         log.debug("No cached event — polling AzuraCast API")
         event = await fetch_now_playing(url)
-        if event is not None:
-            self._polled = (event, time.monotonic())
+        self._polled = (event, time.monotonic())
         return event
+
+    async def _no_info(self, network_name: str, channel: str, message: str) -> None:
+        now = time.monotonic()
+        key = (network_name, channel)
+        if now - self._last_no_info.get(key, -_NO_INFO_INTERVAL) >= _NO_INFO_INTERVAL:
+            self._last_no_info[key] = now
+            await self.irc.send(network_name, channel, message)
 
     async def _cmd_np(self, network_name: str, chan: ChannelConfig) -> None:
         channel = chan.name
         event = await self._get_event()
         if event is None:
-            await self.irc.send(network_name, channel, "No song information available yet.")
+            await self._no_info(network_name, channel, "No song information available yet.")
             return
 
         key = (network_name, channel, "np")
@@ -118,7 +127,7 @@ class ChannelCommandHandler:
         channel = chan.name
         event = await self._get_event()
         if event is None or event.playing_next is None:
-            await self.irc.send(network_name, channel, "No upcoming song information available.")
+            await self._no_info(network_name, channel, "No upcoming song information available.")
             return
 
         key = (network_name, channel, "next")
