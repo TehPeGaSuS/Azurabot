@@ -32,10 +32,23 @@ dj_name = "Auto DJ"
 artist = "Unknown Artist"
 title = "Unknown Title"
 
-# Auth methods: "sasl", "nickserv", "on_connect", "none"
+# One [networks.<name>] section per network. Quote names with dots or spaces:
+# [networks."irc.example.net"]
+#
+# auth_method: "sasl", "nickserv" or "none" (default)
+#
+# on_connect_commands run once connected, with any auth_method, before joins.
+# nick_taken_commands run once connected if the nick was in use and the bot had
+# to connect as <nick>_1 instead.
+#
+# channels has one { ... } entry per channel, each on a single line. Only "name"
+# is required:
+#   mode      = "live"   live, hourly, Xm or Xh
+#   listeners = true     show the listener count
+#   dj        = true     show the DJ name
+#   enabled   = true     announce songs here (the bot joins either way)
 
-[[networks]]
-name = "Libera"
+[networks.Libera]
 host = "irc.libera.chat"
 port = 6697
 tls = true
@@ -43,38 +56,36 @@ nick = "radiobot"
 auth_method = "sasl"
 sasl_user = "radiobot"
 sasl_pass = "secret"
-home_channel = "#radiobot"
+channels = [
+  { name = "#radiobot" },
+]
 
-[[networks]]
-name = "OFTC"
+[networks.OFTC]
 host = "irc.oftc.net"
 port = 6697
 tls = true
 nick = "radiobot"
 auth_method = "nickserv"
 nickserv_pass = "secret"
+channels = [
+  { name = "#radiobot", mode = "hourly" },
+]
 
-[[networks]]
-name = "DALnet"
+[networks.DALnet]
 host = "irc.dal.net"
-port = 6667
-tls = false
+port = 6697
+tls = true
 nick = "radiobot"
-auth_method = "on_connect"
 on_connect_delay_sec = 2
 on_connect_commands = [
-  "PRIVMSG NickServ@services.dal.net :IDENTIFY secret",
-  "MODE radiobot +x"
+  "NICKSERV IDENTIFY secret",
+  "MODE radiobot +x",
 ]
-# nick_taken_commands = [
-#   "PRIVMSG NickServ :RECOVER radiobot <password>",
-#   "NICK radiobot",
-# ]
-
-[[networks]]
-name = "ExampleOpen"
-host = "irc.example.net"
-port = 6667
-tls = false
-nick = "radiobot"
-auth_method = "none"
+nick_taken_commands = [
+  "NICKSERV RECOVER radiobot secret",
+  "NICK radiobot",
+]
+channels = [
+  { name = "#radiobot" },
+  { name = "#chat", mode = "30m", listeners = false, dj = false },
+]

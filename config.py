@@ -1,17 +1,37 @@
 """
 config.py — Load and validate config.toml into dataclasses.
-Networks are always sourced from config; never from the DB.
+config.toml is the single source of truth for networks, channels and all
+settings. The database only holds runtime state (see db.py).
 """
 
 from __future__ import annotations
 
+import re
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Literal
 
 
-AuthMethod = Literal["sasl", "nickserv", "on_connect", "none"]
+AuthMethod = Literal["sasl", "nickserv", "none"]
+AUTH_METHODS = ("sasl", "nickserv", "none")
+
+_INTERVAL_RE = re.compile(r"^(\d+)([mh])$")
+
+
+def parse_mode(mode: str) -> int:
+    """
+    Minimum number of seconds between announcements for an announce mode.
+    'live' is 0, 'hourly' is an alias for '1h'. Raises ValueError if invalid.
+    """
+    if mode == "live":
+        return 0
+    if mode == "hourly":
+        return 3600
+    m = _INTERVAL_RE.match(mode)
+    if not m:
+        raise ValueError(f"invalid mode '{mode}' (use live, hourly, Xm or Xh)")
+    return int(m.group(1)) * (60 if m.group(2) == "m" else 3600)
 
 
 @dataclass
@@ -62,13 +82,22 @@ class CommandsConfig:
 
 
 @dataclass
+class ChannelConfig:
+    name: str
+    mode: str = "live"
+    listeners: bool = True
+    dj: bool = True
+    enabled: bool = True   # announcements on/off; the channel is joined either way
+
+
+@dataclass
 class NetworkConfig:
     name: str
     host: str
-    port: int
-    tls: bool
     nick: str
-    auth_method: AuthMethod
+    port: int = 6667
+    tls: bool = False
+    auth_method: AuthMethod = "none"
 
     # SASL
     sasl_user: str = ""
@@ -77,15 +106,20 @@ class NetworkConfig:
     # NickServ
     nickserv_pass: str = ""
 
-    # On-connect
+    # Raw commands sent after registration, with any auth_method, before joins
     on_connect_commands: list[str] = field(default_factory=list)
     on_connect_delay_sec: float = 2.0
 
-    # Home channel — joined automatically on every connect
-    home_channel: str = ""
-
-    # Nick recovery — run when 433/437 is received (nick in use / unavailable)
+    # Raw commands sent once connected, if we had to settle for a fallback nick
     nick_taken_commands: list[str] = field(default_factory=list)
+
+    channels: list[ChannelConfig] = field(default_factory=list)
+
+    def get_channel(self, name: str) -> ChannelConfig | None:
+        for chan in self.channels:
+            if chan.name.lower() == name.lower():
+                return chan
+        return None
 
 
 @dataclass
@@ -100,9 +134,13 @@ class Config:
 
     def get_network(self, name: str) -> NetworkConfig | None:
         for net in self.networks:
-            if net.name == name:
+            if net.name.lower() == name.lower():
                 return net
         return None
+
+    def get_channel(self, network_name: str, channel: str) -> ChannelConfig | None:
+        net = self.get_network(network_name)
+        return net.get_channel(channel) if net else None
 
 
 def _unescape(s: str) -> str:
@@ -116,17 +154,82 @@ def _unescape(s: str) -> str:
     return s.encode("raw_unicode_escape").decode("unicode_escape")
 
 
+def _build(cls, raw, where: str):
+    """Build a dataclass from a TOML table, rejecting unknown/missing/mistyped keys."""
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where} must be a table")
+    known = {f.name: f for f in fields(cls)}
+    unknown = sorted(set(raw) - set(known))
+    if unknown:
+        raise ValueError(f"{where}: unknown option(s): {', '.join(unknown)}")
+    types = {"str": str, "int": int, "bool": bool, "float": (int, float)}
+    for key, value in raw.items():
+        ftype = known[key].type
+        expected = types.get(ftype)
+        if expected and (not isinstance(value, expected)
+                         or (isinstance(value, bool) and ftype != "bool")):
+            raise ValueError(f"{where}: {key} must be of type {ftype}")
+        if ftype == "list[str]" and not (
+            isinstance(value, list) and all(isinstance(v, str) for v in value)
+        ):
+            raise ValueError(f"{where}: {key} must be a list of strings")
+    try:
+        return cls(**raw)
+    except TypeError as exc:
+        raise ValueError(f"{where}: {exc}") from None
+
+
+def _load_network(name: str, raw: dict) -> NetworkConfig:
+    where = f"[networks.{name}]"
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where} must be a table")
+    raw = dict(raw)
+    if "home_channel" in raw:
+        raise ValueError(
+            f"{where}: home_channel no longer exists; "
+            f"add it to the network's channels list"
+        )
+    if raw.get("auth_method") == "on_connect":
+        raise ValueError(
+            f'{where}: auth_method "on_connect" no longer exists; use "none" '
+            "(on_connect_commands now run with any auth_method)"
+        )
+    if "name" in raw:
+        raise ValueError(f"{where}: remove 'name', it comes from the section header")
+
+    channels_raw = raw.pop("channels", [])
+    if not isinstance(channels_raw, list):
+        raise ValueError(f"{where}: channels must be a list: channels = [ {{ name = \"#channel\" }}, ]")
+
+    net = _build(NetworkConfig, {"name": name, **raw}, where)
+    if net.auth_method not in AUTH_METHODS:
+        raise ValueError(f"{where}: auth_method must be one of: {', '.join(AUTH_METHODS)}")
+
+    for c in channels_raw:
+        chan = _build(ChannelConfig, c, f"{where} channels")
+        if not chan.name.startswith(("#", "&", "+", "!")) or re.search(r"[\s,]", chan.name):
+            raise ValueError(f"{where}: invalid channel name '{chan.name}'")
+        if net.get_channel(chan.name):
+            raise ValueError(f"{where}: channel {chan.name} is listed twice")
+        try:
+            parse_mode(chan.mode)
+        except ValueError as exc:
+            raise ValueError(f"{where}: {chan.name}: {exc}") from None
+        net.channels.append(chan)
+    return net
+
+
 def load(path: str | Path = "config.toml") -> Config:
     with open(path, "rb") as f:
         raw = tomllib.load(f)
 
-    webhook = WebhookConfig(**raw.get("webhook", {}))
-    database = DatabaseConfig(**raw.get("database", {}))
-    owner = OwnerConfig(**raw.get("owner", {}))
+    webhook = _build(WebhookConfig, raw.get("webhook", {}), "[webhook]")
+    database = _build(DatabaseConfig, raw.get("database", {}), "[database]")
+    owner = _build(OwnerConfig, raw.get("owner", {}), "[owner]")
 
     announce_raw = raw.get("announce", {})
     fallbacks_raw = announce_raw.pop("fallbacks", {})
-    fallbacks = AnnounceFallbacks(**fallbacks_raw)
+    fallbacks = _build(AnnounceFallbacks, fallbacks_raw, "[announce.fallbacks]")
 
     # Unescape \xNN sequences in the format string so mIRC codes work.
     # config.toml must use single-quoted (literal) strings for the format:
@@ -134,34 +237,29 @@ def load(path: str | Path = "config.toml") -> Config:
     if "format" in announce_raw:
         announce_raw["format"] = _unescape(announce_raw["format"])
 
-    announce = AnnounceConfig(**announce_raw, fallbacks=fallbacks)
+    announce = _build(AnnounceConfig, announce_raw, "[announce]")
+    announce.fallbacks = fallbacks
 
     commands_raw = raw.get("commands", {})
     if "next_format" in commands_raw:
         commands_raw["next_format"] = _unescape(commands_raw["next_format"])
     if "np_format" in commands_raw:
         commands_raw["np_format"] = _unescape(commands_raw["np_format"])
-    commands = CommandsConfig(**commands_raw)
+    commands = _build(CommandsConfig, commands_raw, "[commands]")
 
-    azuracast = AzuracastConfig(**raw.get("azuracast", {}))
+    azuracast = _build(AzuracastConfig, raw.get("azuracast", {}), "[azuracast]")
 
-    networks = []
-    for n in raw.get("networks", []):
-        networks.append(NetworkConfig(
-            name=n["name"],
-            host=n["host"],
-            port=n.get("port", 6667),
-            tls=n.get("tls", False),
-            nick=n["nick"],
-            auth_method=n.get("auth_method", "none"),
-            sasl_user=n.get("sasl_user", ""),
-            sasl_pass=n.get("sasl_pass", ""),
-            nickserv_pass=n.get("nickserv_pass", ""),
-            on_connect_commands=n.get("on_connect_commands", []),
-            on_connect_delay_sec=n.get("on_connect_delay_sec", 2.0),
-            home_channel=n.get("home_channel", ""),
-            nick_taken_commands=n.get("nick_taken_commands", []),
-        ))
+    networks_raw = raw.get("networks", {})
+    if isinstance(networks_raw, list):
+        raise ValueError(
+            "[[networks]] is the old config format. Use one [networks.<name>] section "
+            "per network, with a channels = [ { name = \"#channel\" }, ] list in it. "
+            "export_channels.py prints the channels stored in your old bot.db."
+        )
+    networks = [_load_network(name, n) for name, n in networks_raw.items()]
+    names = [n.name.lower() for n in networks]
+    if len(names) != len(set(names)):
+        raise ValueError("Two networks have the same name (names are case-insensitive)")
 
     if not networks:
         raise ValueError("No networks defined in config.toml")

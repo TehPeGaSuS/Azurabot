@@ -1,6 +1,6 @@
 # azurabot
 
-An IRC bot that announces now-playing information from an [AzuraCast](https://www.azuracast.com/) radio station via webhooks. Supports multiple IRC networks simultaneously, per-channel announce modes, and full management via IRC private messages.
+An IRC bot that announces now-playing information from an [AzuraCast](https://www.azuracast.com/) radio station via webhooks. Supports multiple IRC networks simultaneously, per-channel announce modes, and live control via IRC private messages.
 
 ---
 
@@ -61,7 +61,7 @@ port   = 8080         # Port AzuraCast will POST to
 secret = "changeme"   # Must match the secret set in AzuraCast
 
 [database]
-path = "bot.db"       # SQLite file path (created automatically)
+path = "bot.db"       # SQLite file for runtime state (created automatically)
 
 [owner]
 nickname = "YourNick"     # Your bot-local owner nickname
@@ -89,62 +89,94 @@ trigger      = "!"
 next_format = 'Next up: \x02{artist} - {title}\x02'
 ```
 
-#### Network entries
+#### Networks and channels
 
-Add one `[[networks]]` block per IRC server. `auth_method` must be one of: `sasl`, `nickserv`, `on_connect`, `none`.
+The config file is the only place where networks and channels are defined. The database just remembers when each channel last got an announcement.
+
+Add one `[networks.<name>]` section per IRC server, with its channels in a `channels` list. Each `{ ... }` entry must stay on one line. Names with dots or spaces need quotes: `[networks."irc.example.net"]`.
 
 ```toml
-# SASL PLAIN (e.g. Libera, OFTC)
-[[networks]]
-name      = "Libera"
-host      = "irc.libera.chat"
-port      = 6697
-tls       = true
-nick      = "mybot"
+# SASL PLAIN
+[networks.Libera]
+host        = "irc.libera.chat"
+port        = 6697
+tls         = true
+nick        = "mybot"
 auth_method = "sasl"
 sasl_user   = "mybot"
 sasl_pass   = "secret"
+channels = [
+  { name = "#radio" },
+]
 
-# NickServ IDENTIFY (older networks)
-[[networks]]
-name      = "SomeNet"
-host      = "irc.somenet.org"
-port      = 6697
-tls       = true
-nick      = "mybot"
-auth_method  = "nickserv"
+# NickServ IDENTIFY
+[networks.SomeNet]
+host          = "irc.somenet.org"
+port          = 6697
+tls           = true
+nick          = "mybot"
+auth_method   = "nickserv"
 nickserv_pass = "secret"
+channels = [
+  { name = "#radio", mode = "hourly" },
+]
 
-# Custom on-connect commands (e.g. DALnet)
-[[networks]]
-name      = "DALnet"
-host      = "irc.dal.net"
-port      = 6667
-tls       = false
-nick      = "mybot"
-auth_method       = "on_connect"
+# Custom commands
+[networks.DALnet]
+host = "irc.dal.net"
+port = 6697
+tls  = true
+nick = "mybot"
 on_connect_delay_sec = 2
 on_connect_commands  = [
-  "PRIVMSG NickServ@services.dal.net :IDENTIFY secret",
-  "MODE mybot +x"
+  "NICKSERV IDENTIFY secret",
+  "MODE mybot +x",
 ]
-# Optional: commands to run if the bot's nick is taken (433) or unavailable (437).
-# Run once per connect attempt; bot gives up until next reconnect if still unresolved.
-# If omitted, the bot falls back to appending _ to its nick.
 nick_taken_commands = [
-  "PRIVMSG NickServ :RECOVER mybot <password>",
+  "NICKSERV RECOVER mybot secret",
   "NICK mybot",
 ]
-
-# No auth
-[[networks]]
-name = "OpenNet"
-host = "irc.example.net"
-port = 6667
-tls  = false
-nick = "mybot"
-auth_method = "none"
+channels = [
+  { name = "#chat", mode = "30m", listeners = false, dj = false },
+]
 ```
+
+| Network option | Default | Description |
+|---|---|---|
+| `host`, `nick` | required | Server address and bot nick. |
+| `port` | `6667` | |
+| `tls` | `false` | |
+| `auth_method` | `"none"` | `sasl` (with `sasl_user`, `sasl_pass`), `nickserv` (with `nickserv_pass`) or `none`. |
+| `on_connect_commands` | `[]` | Raw IRC commands sent once connected, before joining channels. Work with any `auth_method`. |
+| `on_connect_delay_sec` | `2.0` | Wait before sending `on_connect_commands`. |
+| `nick_taken_commands` | `[]` | Raw IRC commands to get the nick back. If the nick is in use, the bot connects as `mybot_1` (then `_2`, `_3`) and sends these before authenticating. |
+
+| Channel option | Default | Description |
+|---|---|---|
+| `name` | required | Channel name, including the `#`. |
+| `mode` | `"live"` | See [Announce modes](#announce-modes). |
+| `listeners` | `true` | Show the listener count. |
+| `dj` | `true` | Show the DJ name. |
+| `enabled` | `true` | Announce songs. The bot joins the channel and answers `!np`/`!next` either way. |
+
+With `listeners` or `dj` off, the part of the announce format between `|` separators that contains `{listeners}` or `{dj_name}` is left out.
+
+#### Announce modes
+
+| Mode | Behaviour |
+|---|---|
+| `live` | Announce on every song change immediately. |
+| `hourly` | Alias for `1h`. |
+| `Xm` | Announce at most once every X minutes, only if the song changed. |
+| `Xh` | Announce at most once every X hours, only if the song changed. |
+
+### Upgrading from the old config format
+
+Older versions used `[[networks]]` blocks and kept channels in the database. The bot refuses to start with that format. To convert:
+
+1. Run `python export_channels.py bot.db` to print your existing channels as config entries.
+2. Turn each `[[networks]]` block into `[networks.<name>]`, drop its `name` and `home_channel` lines, and paste its `channels` list into it.
+3. Replace `auth_method = "on_connect"` with `"none"`.
 
 ---
 
@@ -199,7 +231,14 @@ Send `SIGHUP` to reload `config.toml` live:
 kill -HUP $(pgrep -f "python main.py")
 ```
 
-Networks are diffed against the running state: new ones connect, removed ones disconnect, changed ones reconnect, unchanged ones are left alone. See also the `reload` PM command below.
+The new config is compared with the running state:
+
+- Networks are connected, disconnected or, if their own settings changed, reconnected.
+- If only the channel list changed, channels are joined or left without reconnecting.
+- Formats, announce settings and the owner login are swapped in place.
+- `[webhook]` and `[database]` changes need a restart.
+
+If the new file has an error, the bot logs it and keeps running with the old config. See also the `reload` PM command below.
 
 ---
 
@@ -227,33 +266,16 @@ After **3 failed attempts**, your hostmask is locked out for **10 minutes**.
 
 All commands are sent as private messages to the bot. You must be authenticated first.
 
-### Channel management
+Channels are added, removed and configured in the config file, followed by `reload`.
+
+### Channels
 
 | Command | Description |
 |---|---|
-| `add <#channel> [mode]` | Register a channel on the current network. Mode defaults to `live`. |
-| `remove <#channel> [network]` | Unregister a channel. |
-| `list` | List all registered channels across all networks. |
+| `list` | List all channels across all networks. |
 | `info <#channel> [network]` | Show full details for a channel. |
-
-### Per-channel settings
-
-| Command | Description |
-|---|---|
-| `set mode <#channel> <mode> [network]` | Change announce mode (`live`, `hourly`, `Xm`, `Xh`). |
-| `set listeners <#channel> on\|off [network]` | Toggle listener count in announcements. |
-| `set dj <#channel> on\|off [network]` | Toggle DJ name in announcements. |
-| `enable <#channel> [network]` | Resume announcements to a paused channel. |
-| `disable <#channel> [network]` | Pause announcements without removing the channel. |
-
-### Announce modes
-
-| Mode | Behaviour |
-|---|---|
-| `live` | Announce on every song change immediately. |
-| `hourly` | Alias for `1h`. |
-| `Xm` | Announce at most once every X minutes, only if the song changed. |
-| `Xh` | Announce at most once every X hours, only if the song changed. |
+| `enable <#channel> [network]` | Resume announcements until the next reload or restart. |
+| `disable <#channel> [network]` | Pause announcements until the next reload or restart. |
 
 ### Testing & diagnostics
 
@@ -263,23 +285,23 @@ All commands are sent as private messages to the bot. You must be authenticated 
 | `status` | Webhook server health, queue depth, time of last event. |
 | `netstatus` | Connection status of all IRC networks. |
 | `reconnect <network>` | Force-disconnect and reconnect a specific network. |
-| `reload [--purge]` | Reload `config.toml` and apply network changes live. Pass `--purge` to also remove DB channels for any networks dropped from the config. |
+| `reload` | Reload the config file and apply network and channel changes live. |
 | `help` | Show the full command list. |
 
 ### Notes on `[network]`
 
-When omitted, the network defaults to whichever network the PM was received on. Use the explicit `[network]` argument when `#channel` exists on multiple networks, e.g.:
+It can be left out if `#channel` is configured on only one network. Otherwise the bot asks you to add it, e.g.:
 
 ```
 info #radio Libera
-remove #radio DALnet
+disable #radio DALnet
 ```
 
 ---
 
 ## Channel commands
 
-The following commands can be used by anyone in a registered channel. Each command is suppressed per channel if the song hasn't changed since the last reply — the current song acts as the natural cooldown. The bot only responds in channels that have been registered with `add`.
+The following commands can be used by anyone in a configured channel. Each command is suppressed per channel if the song hasn't changed since the last reply — the current song acts as the natural cooldown. The bot only responds in channels listed in the config.
 
 | Command | Description |
 |---|---|
@@ -304,6 +326,7 @@ azurabot/
 ├── commands/
 │   ├── pm_commands.py      Owner PM command parser + handlers
 │   └── channel_commands.py Public channel commands (!np, !next)
+├── export_channels.py      Prints channels from an old bot.db as config entries
 ├── requirements.txt
 ├── config.toml             Example config (copy and edit)
 └── README.md

@@ -5,7 +5,10 @@ Auth: the owner does `/msg bot identify <nickname> <password>`.
 Sessions are stored in memory, keyed by (network_name, nick!user@host).
 This means authenticating on DALnet does NOT grant a session on Libera —
 each network requires its own identify. However, once authenticated on any
-network, the owner can manage channels/settings across all networks.
+network, the owner can control channels across all networks.
+
+Channels and their settings are defined in the config file only; nothing here
+edits them. enable/disable are temporary and last until the next reload.
 
 After 3 failed attempts from a (network, mask) pair, it is locked out for
 10 minutes.
@@ -17,11 +20,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import time
 from datetime import datetime, timezone
 
-from config import Config
+from config import ChannelConfig, Config
 from db import Database
 from webhook import SongEvent
 
@@ -29,13 +31,10 @@ log = logging.getLogger(__name__)
 
 _LOCKOUT_ATTEMPTS = 3
 _LOCKOUT_DURATION = 600  # seconds
-_INTERVAL_RE = re.compile(r"^(\d+)(m|h)$")
 
 
-def _valid_mode(mode: str) -> bool:
-    if mode in ("live", "hourly"):
-        return True
-    return bool(_INTERVAL_RE.match(mode))
+def _on_off(value: bool) -> str:
+    return "on" if value else "off"
 
 
 class PMCommandHandler:
@@ -55,6 +54,7 @@ class PMCommandHandler:
         self.queue = event_queue
         self.last_event = last_event  # shared reference from main
         self.reload_callback = None  # set by main after wiring
+        self._tasks: set[asyncio.Task] = set()
 
         # (network_name, mask) -> True (authenticated)
         self._sessions: dict[tuple[str, str], bool] = {}
@@ -87,11 +87,8 @@ class PMCommandHandler:
             return
 
         dispatch = {
-            "add":        self._cmd_add,
-            "remove":     self._cmd_remove,
             "list":       self._cmd_list,
             "info":       self._cmd_info,
-            "set":        self._cmd_set,
             "enable":     self._cmd_enable,
             "disable":    self._cmd_disable,
             "test":       self._cmd_test,
@@ -105,6 +102,11 @@ class PMCommandHandler:
         handler = dispatch.get(cmd)
         if handler:
             await handler(network_name, mask, args)
+        elif cmd in ("add", "remove", "set"):
+            await self._reply(
+                network_name, mask,
+                f"'{cmd}' is gone: edit the channels in the config file, then say \x02reload\x02.",
+            )
         else:
             await self._reply(network_name, mask, f"Unknown command '{cmd}'. Say 'help' for a list.")
 
@@ -129,26 +131,28 @@ class PMCommandHandler:
 
     async def _resolve_channel(
         self, network_name: str, mask: str, channel: str, explicit_net: str | None
-    ) -> tuple[str, str] | None:
+    ) -> tuple[str, ChannelConfig] | None:
         """
-        Resolve (net, channel) for a command, handling ambiguity.
-        - If explicit_net is given, use it directly.
-        - If the channel exists on exactly one network, use that.
-        - If it exists on multiple networks, reply asking for explicit network and return None.
-        - If it doesn't exist anywhere, reply with not-found and return None.
+        Find a configured channel, as (network name, channel config).
+        Without explicit_net, the channel must exist on exactly one network.
+        Otherwise replies with the reason and returns None.
         """
         if explicit_net:
-            return (explicit_net, channel)
-        all_rows = await self.db.get_all_channels()
-        matches = [r["network_name"] for r in all_rows if r["channel"].lower() == channel.lower()]
+            net = self.cfg.get_network(explicit_net)
+            chan = net.get_channel(channel) if net else None
+            if not chan:
+                await self._reply(network_name, mask, f"{channel} on {explicit_net} not found.")
+                return None
+            return (net.name, chan)
+        matches = [(n.name, c) for n in self.cfg.networks if (c := n.get_channel(channel))]
         if not matches:
-            await self._reply(network_name, mask, f"{channel} is not registered on any network.")
+            await self._reply(network_name, mask, f"{channel} is not in the config on any network.")
             return None
-        if len(matches) == 1:
-            return (matches[0], channel)
-        nets = ", ".join(matches)
-        await self._reply(network_name, mask, f"{channel} exists on multiple networks ({nets}). Specify one: <command> {channel} <network>")
-        return None
+        if len(matches) > 1:
+            nets = ", ".join(name for name, _ in matches)
+            await self._reply(network_name, mask, f"{channel} exists on multiple networks ({nets}). Specify one: <command> {channel} <network>")
+            return None
+        return matches[0]
 
     async def _cmd_identify(self, network_name: str, mask: str, args: list[str]) -> None:
         if self._is_locked(network_name, mask):
@@ -190,56 +194,21 @@ class PMCommandHandler:
             log.info("Session cleared on QUIT: %s on %s", mask, network_name)
 
     # ------------------------------------------------------------------ #
-    # Channel management
+    # Channels
     # ------------------------------------------------------------------ #
 
-    async def _cmd_add(self, network_name: str, mask: str, args: list[str]) -> None:
-        """add <#channel> [mode]  — mode defaults to 'live'"""
-        if not args:
-            await self._reply(network_name, mask, "Usage: add <#channel> [live|hourly|Xm|Xh]")
-            return
-        channel = args[0]
-        mode = args[1] if len(args) > 1 else "live"
-        if not _valid_mode(mode):
-            await self._reply(network_name, mask, f"Invalid mode '{mode}'. Use: live, hourly, Xm, or Xh")
-            return
-        row_id = await self.db.add_channel(network_name, channel, mode)
-        if row_id is None:
-            await self._reply(network_name, mask, f"{channel} on {network_name} is already registered.")
-        else:
-            await self.irc.join_channel(network_name, channel)
-            await self._reply(network_name, mask, f"Added {channel} on {network_name} (mode: {mode}).")
-
-    async def _cmd_remove(self, network_name: str, mask: str, args: list[str]) -> None:
-        """remove <#channel> [network]"""
-        if not args:
-            await self._reply(network_name, mask, "Usage: remove <#channel> [network]")
-            return
-        channel = args[0]
-        resolved = await self._resolve_channel(network_name, mask, channel, args[1] if len(args) > 1 else None)
-        if not resolved:
-            return
-        net, channel = resolved
-        removed = await self.db.remove_channel(net, channel)
-        if removed:
-            await self.irc.part_channel(net, channel)
-            await self._reply(network_name, mask, f"Removed {channel} from {net}.")
-        else:
-            await self._reply(network_name, mask, f"{channel} on {net} not found.")
-
     async def _cmd_list(self, network_name: str, mask: str, args: list[str]) -> None:
-        rows = await self.db.get_all_channels()
+        rows = [(net.name, chan) for net in self.cfg.networks for chan in net.channels]
         if not rows:
-            await self._reply(network_name, mask, "No channels registered.")
+            await self._reply(network_name, mask, "No channels configured.")
             return
-        await self._reply(network_name, mask, f"{'ID':<4} {'Network':<12} {'Channel':<20} {'Mode':<10} {'Listeners':<10} {'DJ':<6} {'Enabled'}")
-        await self._reply(network_name, mask, "-" * 72)
-        for row in rows:
+        await self._reply(network_name, mask, f"{'Network':<12} {'Channel':<20} {'Mode':<10} {'Listeners':<10} {'DJ':<6} {'Enabled'}")
+        await self._reply(network_name, mask, "-" * 67)
+        for net, chan in rows:
             await self._reply(
                 network_name, mask,
-                f"{row['id']:<4} {row['network_name']:<12} {row['channel']:<20} "
-                f"{row['announce_mode']:<10} {'on' if row['show_listeners'] else 'off':<10} "
-                f"{'on' if row['show_dj'] else 'off':<6} {'yes' if row['enabled'] else 'no'}"
+                f"{net:<12} {chan.name:<20} {chan.mode:<10} {_on_off(chan.listeners):<10} "
+                f"{_on_off(chan.dj):<6} {'yes' if chan.enabled else 'no'}"
             )
 
     async def _cmd_info(self, network_name: str, mask: str, args: list[str]) -> None:
@@ -251,69 +220,19 @@ class PMCommandHandler:
         resolved = await self._resolve_channel(network_name, mask, channel, args[1] if len(args) > 1 else None)
         if not resolved:
             return
-        net, channel = resolved
-        row = await self.db.get_channel(net, channel)
-        if not row:
-            await self._reply(network_name, mask, f"{channel} on {net} not found.")
-            return
-        await self._reply(network_name, mask, f"Channel:      {row['channel']}")
-        await self._reply(network_name, mask, f"Network:      {row['network_name']}")
-        await self._reply(network_name, mask, f"Mode:         {row['announce_mode']}")
-        await self._reply(network_name, mask, f"Listeners:    {'on' if row['show_listeners'] else 'off'}")
-        await self._reply(network_name, mask, f"DJ name:      {'on' if row['show_dj'] else 'off'}")
-        await self._reply(network_name, mask, f"Enabled:      {'yes' if row['enabled'] else 'no'}")
-        await self._reply(network_name, mask, f"Last announce:{row['last_announced_at'] or 'never'}")
-        await self._reply(network_name, mask, f"Added:        {row['added_at']}")
+        net, chan = resolved
+        last = await self.db.get_last_announced(net, chan.name)
+        await self._reply(network_name, mask, f"Channel:       {chan.name}")
+        await self._reply(network_name, mask, f"Network:       {net}")
+        await self._reply(network_name, mask, f"Mode:          {chan.mode}")
+        await self._reply(network_name, mask, f"Listeners:     {_on_off(chan.listeners)}")
+        await self._reply(network_name, mask, f"DJ name:       {_on_off(chan.dj)}")
+        await self._reply(network_name, mask, f"Enabled:       {'yes' if chan.enabled else 'no'}")
+        await self._reply(network_name, mask, f"Last announce: {last or 'never'}")
 
     # ------------------------------------------------------------------ #
-    # Per-channel settings
+    # Temporary pause
     # ------------------------------------------------------------------ #
-
-    async def _cmd_set(self, network_name: str, mask: str, args: list[str]) -> None:
-        """
-        set delay <#channel> <seconds>
-        set listeners <#channel> on|off
-        set dj <#channel> on|off
-        set mode <#channel> live|hourly|Xm|Xh
-        """
-        if len(args) < 3:
-            await self._reply(network_name, mask, "Usage: set <delay|listeners|dj|mode> <#channel> <value> [network]")
-            return
-
-        sub, channel, value = args[0].lower(), args[1], args[2]
-        resolved = await self._resolve_channel(network_name, mask, channel, args[3] if len(args) > 3 else None)
-        if not resolved:
-            return
-        net, channel = resolved
-
-        if sub == "delay":
-            # Legacy: treat as mode Xs/Xm
-            await self._reply(network_name, mask, "Use 'set mode' to change announce timing (live, hourly, Xm, Xh).")
-            return
-
-        elif sub == "mode":
-            if not _valid_mode(value):
-                await self._reply(network_name, mask, f"Invalid mode '{value}'. Use: live, hourly, Xm, or Xh")
-                return
-            await self.db.set_channel_field(net, channel, "announce_mode", value)
-            await self._reply(network_name, mask, f"Mode for {channel} on {net} set to '{value}'.")
-
-        elif sub == "listeners":
-            if value not in ("on", "off"):
-                await self._reply(network_name, mask, "Value must be 'on' or 'off'.")
-                return
-            await self.db.set_channel_field(net, channel, "show_listeners", 1 if value == "on" else 0)
-            await self._reply(network_name, mask, f"Listeners display for {channel} on {net}: {value}.")
-
-        elif sub == "dj":
-            if value not in ("on", "off"):
-                await self._reply(network_name, mask, "Value must be 'on' or 'off'.")
-                return
-            await self.db.set_channel_field(net, channel, "show_dj", 1 if value == "on" else 0)
-            await self._reply(network_name, mask, f"DJ name display for {channel} on {net}: {value}.")
-
-        else:
-            await self._reply(network_name, mask, f"Unknown setting '{sub}'. Use: mode, listeners, dj")
 
     async def _cmd_enable(self, network_name: str, mask: str, args: list[str]) -> None:
         await self._set_enabled(network_name, mask, args, True)
@@ -324,7 +243,7 @@ class PMCommandHandler:
     async def _set_enabled(
         self, network_name: str, mask: str, args: list[str], enabled: bool
     ) -> None:
-        """enable|disable <#channel> [network]"""
+        """enable|disable <#channel> [network] — until the next reload or restart"""
         if not args:
             word = "enable" if enabled else "disable"
             await self._reply(network_name, mask, f"Usage: {word} <#channel> [network]")
@@ -333,13 +252,14 @@ class PMCommandHandler:
         resolved = await self._resolve_channel(network_name, mask, channel, args[1] if len(args) > 1 else None)
         if not resolved:
             return
-        net, channel = resolved
-        ok = await self.db.set_channel_field(net, channel, "enabled", 1 if enabled else 0)
+        net, chan = resolved
+        chan.enabled = enabled
         word = "Enabled" if enabled else "Disabled"
-        if ok:
-            await self._reply(network_name, mask, f"{word} {channel} on {net}.")
-        else:
-            await self._reply(network_name, mask, f"{channel} on {net} not found.")
+        await self._reply(
+            network_name, mask,
+            f"{word} {chan.name} on {net} until the next reload or restart "
+            f"(set 'enabled' in the config to make it permanent).",
+        )
 
     # ------------------------------------------------------------------ #
     # Test
@@ -355,11 +275,7 @@ class PMCommandHandler:
         resolved = await self._resolve_channel(network_name, mask, channel, args[1] if len(args) > 1 else None)
         if not resolved:
             return
-        net, channel = resolved
-        row = await self.db.get_channel(net, channel)
-        if not row:
-            await self._reply(network_name, mask, f"{channel} on {net} not found.")
-            return
+        net, chan = resolved
 
         event = self.last_event[0]
         if event is None:
@@ -378,10 +294,10 @@ class PMCommandHandler:
             )
 
         from announcer import format_message
-        message = format_message(event, self.cfg.announce)
-        sent = await self.irc.send(net, channel, message)
+        message = format_message(event, self.cfg.announce, chan)
+        sent = await self.irc.send(net, chan.name, message)
         if sent:
-            await self._reply(network_name, mask, f"Test announcement sent to {channel} on {net}.")
+            await self._reply(network_name, mask, f"Test announcement sent to {chan.name} on {net}.")
         else:
             await self._reply(network_name, mask, f"Failed to send — {net} may not be connected.")
 
@@ -409,36 +325,38 @@ class PMCommandHandler:
         if not args:
             await self._reply(network_name, mask, "Usage: reconnect <network>")
             return
-        net = args[0]
-        ok = await self.irc.reconnect(net)
-        if ok:
-            await self._reply(network_name, mask, f"Reconnecting {net}...")
-        else:
-            await self._reply(network_name, mask, f"Network '{net}' not found.")
+        net = self.cfg.get_network(args[0])
+        if not net:
+            await self._reply(network_name, mask, f"Network '{args[0]}' not found.")
+            return
+        await self._reply(network_name, mask, f"Reconnecting {net.name}...")
+        self._spawn(self.irc.reconnect(net.name))
 
     async def _cmd_reload(self, network_name: str, mask: str, args: list[str]) -> None:
-        """reload [--purge]  — Reload config.toml and apply network changes live."""
-        purge = "--purge" in args
+        """reload — Reload the config file and apply network and channel changes live."""
         if not self.reload_callback:
             await self._reply(network_name, mask, "Reload not available (callback not wired).")
             return
         await self._reply(network_name, mask, "Reloading config...")
+        self._spawn(self._do_reload(network_name, mask))
+
+    def _spawn(self, coro) -> None:
+        """
+        Run coro outside the IRC client's own task. Commands are handled inside
+        that task, which a reload or reconnect may have to cancel.
+        """
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _do_reload(self, network_name: str, mask: str) -> None:
         try:
-            summary = await self.reload_callback(purge=purge)
+            summary = await self.reload_callback()
         except Exception as exc:
             await self._reply(network_name, mask, f"Reload failed: {exc}")
             return
 
-        parts = []
-        if summary["added"]:
-            parts.append(f"added: {', '.join(summary['added'])}")
-        if summary["removed"]:
-            verb = "removed+purged" if purge else "removed"
-            parts.append(f"{verb}: {', '.join(summary['removed'])}")
-        if summary["restarted"]:
-            parts.append(f"restarted: {', '.join(summary['restarted'])}")
-        if summary["unchanged"]:
-            parts.append(f"unchanged: {', '.join(summary['unchanged'])}")
+        parts = [f"{what}: {', '.join(names)}" for what, names in summary.items() if names]
         await self._reply(network_name, mask, "Done. " + (" | ".join(parts) if parts else "No changes."))
 
     # ------------------------------------------------------------------ #
@@ -450,20 +368,15 @@ class PMCommandHandler:
             "Available commands:",
             "  identify <nick> <pass>            — Authenticate",
             "  logout                            — End session",
-            "  add <#channel> [mode]             — Register channel (mode: live, hourly, Xm, Xh)",
-            "  remove <#channel> [network]       — Unregister channel",
             "  list                              — List all channels",
             "  info <#channel> [network]         — Channel details",
-            "  set mode <#channel> <mode> [net]  — Change announce mode",
-            "  set listeners <#ch> on|off [net]  — Toggle listener count",
-            "  set dj <#ch> on|off [net]         — Toggle DJ name",
-            "  enable <#channel> [network]       — Resume announcements",
-            "  disable <#channel> [network]      — Pause announcements",
+            "  enable <#channel> [network]       — Resume announcements (until reload/restart)",
+            "  disable <#channel> [network]      — Pause announcements (until reload/restart)",
             "  test <#channel> [network]         — Send test announcement",
             "  status                            — Webhook + queue status",
             "  netstatus                         — IRC connection status",
             "  reconnect <network>               — Force reconnect a network",
-            "  reload [--purge]                  — Reload config, apply network changes live",
+            "  reload                            — Apply network/channel changes from the config",
         ]
         for line in lines:
             await self._reply(network_name, mask, line)

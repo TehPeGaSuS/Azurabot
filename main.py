@@ -31,7 +31,11 @@ async def main() -> None:
     config_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("config.toml")
     config_path = config_path.resolve()
     log.info("Loading config from %s", config_path)
-    cfg = cfg_module.load(config_path)
+    try:
+        cfg = cfg_module.load(config_path)
+    except (OSError, ValueError) as exc:
+        log.error("Could not load config: %s", exc)
+        sys.exit(1)
 
     # ── Database ──────────────────────────────────────────────────────────
     db_path = Path(cfg.database.path)
@@ -39,16 +43,6 @@ async def main() -> None:
         db_path = config_path.parent / db_path
     db = Database(str(db_path))
     await db.connect()
-
-    # Warn about channels whose network no longer exists in config
-    known_networks = {n.name for n in cfg.networks}
-    all_channels = await db.get_all_channels()
-    for row in all_channels:
-        if row["network_name"] not in known_networks:
-            log.warning(
-                "Channel %s references unknown network '%s' — skipped at runtime",
-                row["channel"], row["network_name"],
-            )
 
     # ── Shared state ──────────────────────────────────────────────────────
     event_queue: asyncio.Queue[SongEvent] = asyncio.Queue()
@@ -74,7 +68,7 @@ async def main() -> None:
             pm_commands.clear_session(network_name, mask)
 
     # ── IRC manager ───────────────────────────────────────────────────────
-    irc_manager = IRCManager(cfg, pm_handler, session_clear_handler, db)
+    irc_manager = IRCManager(cfg, pm_handler, session_clear_handler)
 
     # ── PM command handler ────────────────────────────────────────────────
     pm_commands = PMCommandHandler(
@@ -88,12 +82,9 @@ async def main() -> None:
 
     # ── Channel command handler ───────────────────────────────────────────
     channel_commands = ChannelCommandHandler(
-        commands_cfg=cfg.commands,
-        announce_cfg=cfg.announce,
-        azuracast_cfg=cfg.azuracast,
+        cfg=cfg,
         irc_manager=irc_manager,
         last_event=last_event,
-        db=db,
     )
 
     async def channel_handler(network_name: str, channel: str, mask: str, message: str) -> None:
@@ -105,7 +96,7 @@ async def main() -> None:
     dispatcher = Dispatcher(
         queue=event_queue,
         db=db,
-        announce_cfg=cfg.announce,
+        cfg=cfg,
         irc_manager=irc_manager,
     )
 
@@ -131,15 +122,22 @@ async def main() -> None:
     log.info("Bot running. Press Ctrl+C to stop.")
 
     # ── Reload ────────────────────────────────────────────────────────────
-    async def do_reload(purge: bool = False) -> dict:
-        log.info("Reloading config from %s (purge=%s)", config_path, purge)
-        new_cfg = cfg_module.load(config_path)
-        summary = await irc_manager.reload(new_cfg, db, purge=purge)
-        dispatcher.reload(new_cfg)
-        channel_commands.reload(new_cfg, removed_networks=summary["removed"])
-        pm_commands.cfg = new_cfg  # type: ignore[union-attr]
-        log.info("Reload complete: %s", summary)
-        return summary
+    reload_lock = asyncio.Lock()
+
+    async def do_reload() -> dict:
+        async with reload_lock:
+            log.info("Reloading config from %s", config_path)
+            try:
+                new_cfg = cfg_module.load(config_path)
+            except (OSError, ValueError) as exc:
+                log.error("Reload failed, keeping the current config: %s", exc)
+                raise
+            summary = await irc_manager.reload(new_cfg)
+            dispatcher.reload(new_cfg)
+            channel_commands.reload(new_cfg, removed_networks=summary["removed"])
+            pm_commands.cfg = new_cfg  # type: ignore[union-attr]
+            log.info("Reload complete: %s", summary)
+            return summary
 
     pm_commands.reload_callback = do_reload  # type: ignore[union-attr]
 
@@ -154,9 +152,18 @@ async def main() -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, _signal_handler)
 
+    sighup_tasks: set[asyncio.Task] = set()
+
+    async def _sighup_reload() -> None:
+        try:
+            await do_reload()
+        except (OSError, ValueError):
+            pass  # already logged; keep running with the old config
+
     def _sighup_handler() -> None:
         log.info("SIGHUP received — scheduling reload")
-        asyncio.ensure_future(do_reload())
+        sighup_tasks.add(task := asyncio.ensure_future(_sighup_reload()))
+        task.add_done_callback(sighup_tasks.discard)
 
     loop.add_signal_handler(signal.SIGHUP, _sighup_handler)
 

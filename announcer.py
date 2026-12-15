@@ -7,14 +7,35 @@ from __future__ import annotations
 
 import logging
 
-from config import AnnounceConfig
+from config import AnnounceConfig, ChannelConfig
 from webhook import SongEvent
 
 log = logging.getLogger(__name__)
 
 
-def format_message(event: SongEvent, cfg: AnnounceConfig) -> str:
-    """Render the announce format string, applying fallbacks for empty fields."""
+def _drop_segments(fmt: str, variable: str) -> str:
+    """
+    Remove the '|'-separated segments of fmt that use {variable}.
+    If that would leave nothing, only the variable itself is removed.
+    """
+    placeholder = "{" + variable + "}"
+    segments = fmt.split("|")
+    kept = [s for s in segments if placeholder not in s]
+    if len(kept) == len(segments):
+        return fmt
+    if not kept:
+        return fmt.replace(placeholder, "")
+    return "|".join(kept).strip(" ")
+
+
+def format_message(event: SongEvent, cfg: AnnounceConfig, chan: ChannelConfig) -> str:
+    """Render the announce format string for a channel, applying fallbacks for empty fields."""
+    fmt = cfg.format
+    if not chan.listeners:
+        fmt = _drop_segments(fmt, "listeners")
+    if not chan.dj:
+        fmt = _drop_segments(fmt, "dj_name")
+
     fb = cfg.fallbacks
 
     variables = {
@@ -29,7 +50,7 @@ def format_message(event: SongEvent, cfg: AnnounceConfig) -> str:
     }
 
     try:
-        return cfg.format.format(**variables)
+        return fmt.format(**variables)
     except KeyError as exc:
         log.error("Unknown variable in announce format: %s", exc)
         # Return a safe fallback

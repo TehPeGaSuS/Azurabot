@@ -3,7 +3,7 @@ irc/client.py — Pure asyncio IRC client. No external IRC library.
 
 Handles:
   - TLS and plain connections
-  - SASL PLAIN, NickServ IDENTIFY, on-connect commands, no auth
+  - SASL PLAIN, NickServ IDENTIFY, on-connect commands, nick recovery
   - PING/PONG keepalive
   - Automatic reconnect with exponential backoff
   - Incoming PM routing to the command handler
@@ -34,13 +34,11 @@ class IRCClient:
         network_cfg,
         pm_handler: Callable,             # async (network_name, mask, message)
         session_clear_handler: Callable,  # async (network_name, mask)
-        on_connected_callback: Callable | None = None,  # async (network_name)
         channel_handler: Callable | None = None,  # async (network_name, channel, mask, message)
     ) -> None:
         self.cfg = network_cfg
         self.pm_handler = pm_handler
         self.session_clear_handler = session_clear_handler
-        self.on_connected_callback = on_connected_callback
         self.channel_handler = channel_handler
 
         self.nick = network_cfg.nick
@@ -50,7 +48,7 @@ class IRCClient:
         self._backoff = _BACKOFF_START
         self._sasl_requested = False
         self._registered = False
-        self._nick_taken_handled = False  # only run nick_taken_commands once per connect
+        self._post_connect_task: asyncio.Task | None = None
         self._nick_attempt = 0            # fallback counter for OneFM_1, OneFM_2, etc
 
     @property
@@ -134,8 +132,8 @@ class IRCClient:
         self._writer = writer
         self._registered = False
         self._sasl_requested = False
-        self._nick_taken_handled = False
         self._nick_attempt = 0
+        self.nick = cfg.nick
 
         # Enable TCP keepalives so NAT/firewall middleboxes don't silently
         # drop idle connections (common with ircd-hybrid networks).
@@ -151,19 +149,22 @@ class IRCClient:
         try:
             await self._read_loop(reader)
         finally:
-            ping_task.cancel()
-            try:
-                await ping_task
-            except asyncio.CancelledError:
-                pass
+            for task in (ping_task, self._post_connect_task):
+                if task:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            self._post_connect_task = None
 
     async def _begin_registration(self) -> None:
         cfg = self.cfg
         if cfg.auth_method == "sasl":
             await self._raw("CAP REQ :sasl")
         else:
-            await self._raw(f"NICK {cfg.nick}")
-            await self._raw(f"USER {cfg.nick} 0 * :{cfg.nick}")
+            await self._send_nick_user()
+
+    async def _send_nick_user(self) -> None:
+        await self._raw(f"NICK {self.cfg.nick}")
+        await self._raw(f"USER {self.cfg.nick} 0 * :{self.cfg.nick}")
 
     # ------------------------------------------------------------------ #
     # Read loop & line dispatch
@@ -228,42 +229,52 @@ class IRCClient:
         elif command == "903":
             log.info("[%s] SASL authentication successful", self.name)
             await self._raw("CAP END")
-            await self._raw(f"NICK {self.cfg.nick}")
-            await self._raw(f"USER {self.cfg.nick} 0 * :{self.cfg.nick}")
+            await self._send_nick_user()
 
         elif command in ("904", "905"):
-            log.error("[%s] SASL authentication failed (%s)", self.name, command)
+            log.error("[%s] SASL authentication failed (%s) — continuing without it", self.name, command)
             await self._raw("CAP END")
+            if not self._registered:
+                await self._send_nick_user()
 
         elif command == "001":
             self._connected = True
             self._registered = True
             self._backoff = _BACKOFF_START
-            log.info("[%s] Registered as %s", self.name, self.cfg.nick)
-            await self._post_connect_auth()
+            if params:
+                self.nick = params[0]  # the server has the last word on our nick
+            log.info("[%s] Registered as %s", self.name, self.nick)
+            # Runs as a task so PINGs are still answered while it waits
+            self._post_connect_task = asyncio.create_task(
+                self._post_connect(), name=f"post-connect-{self.name}"
+            )
+
+        elif command == "NICK" and prefix and params:
+            if prefix.split("!")[0].lower() == self.nick.lower():
+                self.nick = params[0].lstrip(":")
+                log.info("[%s] Nick is now %s", self.name, self.nick)
+
+        elif command == "421" and len(params) > 1 and params[1].upper() == "NS":
+            if self.cfg.auth_method == "nickserv":
+                await self._raw(f"NICKSERV IDENTIFY {self.cfg.nickserv_pass}")
 
         elif command in ("433", "437"):
             reason = "Nick in use" if command == "433" else "Nick unavailable"
-            cmds = self.cfg.nick_taken_commands
-            if cmds:
-                if self._nick_taken_handled:
-                    log.warning("[%s] %s and recovery already attempted — waiting for reconnect", self.name, reason)
-                    return
-                self._nick_taken_handled = True
-                log.warning("[%s] %s — running nick_taken_commands", self.name, reason)
-                for cmd in cmds:
-                    await self._raw(cmd)
-            else:
-                self._nick_attempt += 1
-                if self._nick_attempt > _NICK_MAX_ATTEMPTS:
-                    log.warning("[%s] %s — exhausted nick alternatives, reconnecting", self.name, reason)
-                    if self._writer:
-                        self._writer.close()
-                    return
-                new_nick = f"{self.cfg.nick}_{self._nick_attempt}"
-                log.warning("[%s] %s, trying %s", self.name, reason, new_nick)
-                self.nick = new_nick
-                await self._raw(f"NICK {new_nick}")
+            if self._registered:
+                # We already have a nick; a later NICK command was refused
+                log.warning("[%s] %s, staying as %s", self.name, reason, self.nick)
+                return
+            # Services can't be reached before registration, so take a fallback
+            # nick now; nick_taken_commands run once connected.
+            self._nick_attempt += 1
+            if self._nick_attempt > _NICK_MAX_ATTEMPTS:
+                log.warning("[%s] %s — exhausted nick alternatives, reconnecting", self.name, reason)
+                if self._writer:
+                    self._writer.close()
+                return
+            self.nick = f"{self.cfg.nick}_{self._nick_attempt}"
+            log.warning("[%s] %s, trying %s", self.name, reason, self.nick)
+            await self._raw(f"NICK {self.nick}")
 
         elif command == "PRIVMSG" and prefix:
             await self._handle_privmsg(prefix, params)
@@ -290,8 +301,7 @@ class IRCClient:
         elif subcommand == "NAK":
             log.warning("[%s] CAP NAK: %s — continuing without SASL", self.name, caps)
             await self._raw("CAP END")
-            await self._raw(f"NICK {self.cfg.nick}")
-            await self._raw(f"USER {self.cfg.nick} 0 * :{self.cfg.nick}")
+            await self._send_nick_user()
 
     async def _handle_authenticate(self, params: list[str]) -> None:
         if params and params[0] == "+":
@@ -301,30 +311,35 @@ class IRCClient:
             await self._raw(f"AUTHENTICATE {encoded}")
 
     # ------------------------------------------------------------------ #
-    # Post-connect auth
+    # Post-connect: nick recovery, auth, on-connect commands, joins
     # ------------------------------------------------------------------ #
 
-    async def _post_connect_auth(self) -> None:
+    async def _post_connect(self) -> None:
         cfg = self.cfg
+
+        # Recover the nick first, so that we identify under the right one
+        if self.nick.lower() != cfg.nick.lower() and cfg.nick_taken_commands:
+            log.info("[%s] Connected as %s — running nick_taken_commands", self.name, self.nick)
+            await self._run_commands(cfg.nick_taken_commands)
 
         if cfg.auth_method == "nickserv":
             await asyncio.sleep(1)
-            await self._raw(f"PRIVMSG NickServ :IDENTIFY {cfg.nickserv_pass}")
-            log.debug("[%s] Sent NickServ IDENTIFY", self.name)
+            # Server-side alias; NICKSERV is tried if the server answers 421
+            await self._raw(f"NS IDENTIFY {cfg.nickserv_pass}")
 
-        elif cfg.auth_method == "on_connect":
+        if cfg.on_connect_commands:
             await asyncio.sleep(cfg.on_connect_delay_sec)
-            for cmd in cfg.on_connect_commands:
-                await self._raw(cmd)
-                log.debug("[%s] on-connect: %s", self.name, cmd)
-                await asyncio.sleep(0.5)
+            await self._run_commands(cfg.on_connect_commands)
 
-        if cfg.home_channel:
-            await self._raw(f"JOIN {cfg.home_channel}")
-            log.info("[%s] Joined home channel %s", self.name, cfg.home_channel)
+        # self.cfg, not cfg: a reload may have changed the channel list meanwhile
+        for chan in self.cfg.channels:
+            await self.join(chan.name)
+            log.info("[%s] Joining %s", self.name, chan.name)
 
-        if self.on_connected_callback:
-            await self.on_connected_callback(self.name)
+    async def _run_commands(self, commands: list[str]) -> None:
+        for cmd in commands:
+            await self._raw(cmd)
+            await asyncio.sleep(0.5)
 
     # ------------------------------------------------------------------ #
     # PRIVMSG handler
